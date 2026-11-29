@@ -252,9 +252,35 @@ def test_collapse_time_empty_returns_copy(array_type):
     assert collapsed.isempty
 
 
+def test_collapse_time_empty_events_keep_declared_support():
+    events = core.SpikeTrainArray(empty=True)
+    events.support = core.EpochArray([[2, 3], [7, 8]])
+
+    collapsed = collapse_time(events)
+
+    assert collapsed.isempty
+    np.testing.assert_array_equal(collapsed.support.data, [[0, 2]])
+
+
+def test_collapse_time_binned_events_without_source():
+    events = core.SpikeTrainArray(
+        [2.25, 7.75], support=core.EpochArray([[2, 3], [7, 8]])
+    )
+    binned = events.bin(ds=0.5)
+    binned._eventarray = None  # Model bins stored without the raw events.
+
+    collapsed = collapse_time(binned)
+
+    assert collapsed.eventarray is None
+    np.testing.assert_array_equal(collapsed.data, binned.data)
+    np.testing.assert_allclose(collapsed.bins, [0, 0.5, 1, 1.5, 2])
+
+
 def test_collapse_time_rejects_invalid_inputs():
     with pytest.raises(TypeError, match="unsupported type"):
         collapse_time([1, 2, 3])
+    with pytest.raises(ValueError, match="requires finite support"):
+        collapse_time(core.EpochArray([0, np.inf]))
     for gap in [-1, np.nan, np.inf]:
         with pytest.raises(ValueError, match="gap must be finite and nonnegative"):
             collapse_time(core.EpochArray([2, 3]), gap=gap)
