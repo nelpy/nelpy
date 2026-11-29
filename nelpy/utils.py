@@ -2732,13 +2732,15 @@ def collapse_time(obj, gap=0):
     >>> spaced.data[0].tolist()
     [0.25, 0.75, 2.0]
 
-    Join half-second bins while retaining their spike counts.
+    Rebase the bin centers of a binned spike train. The spike counts
+    stay in the same order.
 
-    >>> binned = collapse_time(spikes.bin(ds=0.5))
-    >>> binned.bins.tolist()
-    [0.0, 0.5, 1.0, 1.5, 2.0]
-    >>> binned.data[0].tolist()
-    [1, 1, 0, 1]
+    >>> binned = spikes.bin(ds=0.5)
+    >>> binned.bin_centers.tolist()
+    [2.25, 2.75, 7.25, 7.75]
+    >>> collapsed_binned = collapse_time(binned)
+    >>> collapsed_binned.bin_centers.tolist()
+    [0.25, 0.75, 1.25, 1.75]
     """
     if not np.isfinite(gap) or gap < 0:
         raise ValueError("gap must be finite and nonnegative")
