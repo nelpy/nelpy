@@ -2812,34 +2812,55 @@ def _collapsed_time_support(support, starts, stops, gap):
     return support
 
 
+def _collapse_time_point_events(times, intervals, starts):
+    first, last = np.searchsorted(times, intervals).T
+    counts = last - first
+    if (
+        first[0] == 0
+        and last[-1] == times.size
+        and np.array_equal(first[1:], last[:-1])
+    ):
+        shifted = times.copy()
+    else:
+        # Gather only the covered spikes when the input has unused timestamps.
+        output_starts = np.cumsum(counts) - counts
+        indices = np.arange(counts.sum(), dtype=first.dtype)
+        indices += np.repeat(first - output_starts, counts)
+        shifted = times[indices]
+
+    # Subtract the original start first to retain precision at large timestamps.
+    shifted -= np.repeat(intervals[:, 0], counts)
+    shifted += np.repeat(starts, counts)
+    return shifted
+
+
 def _collapse_time_event_data(out, intervals, starts, stops, support):
     stateful = isinstance(out, core.StatefulValueEventArray)
     series_data = []
     if out.data is not None:
         for series in out.data:
-            times = np.asarray(
-                series if series.ndim == 1 else series[:, 0], dtype=float
-            )
-            indices = np.searchsorted(times, intervals)
-            if series.ndim > 1:
-                dtype = (
-                    np.result_type(series.dtype, float)
-                    if np.issubdtype(series.dtype, np.number)
-                    else object
+            if series.ndim == 1:
+                times = np.asarray(series, dtype=float)
+                series_data.append(
+                    _collapse_time_point_events(times, intervals, starts)
                 )
+                continue
+
+            times = np.asarray(series[:, 0], dtype=float)
+            indices = np.searchsorted(times, intervals)
+            dtype = (
+                np.result_type(series.dtype, float)
+                if np.issubdtype(series.dtype, np.number)
+                else object
+            )
             pieces = []
             if stateful:
                 end_indices = np.searchsorted(times, intervals[:, 1], side="right")
             for index, ((first, last), (old_start, _), start) in enumerate(
                 zip(indices, intervals, starts)
             ):
-                shifted = times[first:last] - old_start + start
-                if series.ndim == 1:
-                    pieces.append(shifted)
-                    continue
-
                 rows = series[first:last].astype(dtype)
-                rows[:, 0] = shifted
+                rows[:, 0] = times[first:last] - old_start + start
                 if stateful:
                     # At each join the next epoch's entry state follows the exit state.
                     rows = rows[(times[first:last] != old_start) | (rows[:, 1] != 2)]
