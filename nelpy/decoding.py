@@ -287,7 +287,7 @@ def decode1D(
     posterior : np.ndarray
         Posterior distribution with shape (n_ext, n_posterior_bins).
     cum_posterior_lengths : np.ndarray
-        Cumulative posterior lengths for each epoch.
+        Cumulative posterior lengths for each epoch, starting at zero.
     mode_pth : np.ndarray
         Most likely position at each time bin.
     mean_pth : np.ndarray
@@ -303,8 +303,11 @@ def decode1D(
     assert float(w).is_integer(), "w must be a positive integer!"
     assert w > 0, "w must be a positive integer!"
 
-    n_units, t_bins = bst.data.shape
     _, n_xbins = ratemap.shape
+    if bst.isempty:
+        return np.empty((n_xbins, 0)), np.array([0]), np.empty(0), np.empty(0)
+
+    n_units = bst.data.shape[0]
 
     # if we pass a TuningCurve1D object, extract the ratemap and re-order
     # units if necessary
@@ -438,9 +441,9 @@ def decode2D(
     Returns
     -------
     posterior : np.ndarray
-        Posterior distribution with shape (ext_nx, ext_ny, n_posterior_bins).
+        Posterior distribution with shape (ext_ny, ext_nx, n_posterior_bins).
     cum_posterior_lengths : np.ndarray
-        Cumulative posterior lengths for each epoch.
+        Cumulative posterior lengths for each epoch, starting at zero.
     mode_pth : np.ndarray
         Most likely (x, y) position at each time bin.
     mean_pth : np.ndarray
@@ -463,7 +466,16 @@ def decode2D(
     assert float(w).is_integer(), "w must be a positive integer!"
     assert w > 0, "w must be a positive integer!"
 
-    n_units, t_bins = bst.data.shape
+    if bst.isempty:
+        _, n_xbins, n_ybins = ratemap.shape
+        return (
+            np.empty((n_ybins, n_xbins, 0)),
+            np.array([0]),
+            np.empty((2, 0)),
+            np.empty((2, 0)),
+        )
+
+    n_units = bst.data.shape[0]
 
     xbins = None
     ybins = None

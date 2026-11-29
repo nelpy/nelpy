@@ -100,6 +100,27 @@ def _poisson_posterior(ratemap, counts, duration):
     return likelihood / likelihood.sum()
 
 
+@pytest.mark.parametrize(
+    "decode, ratemap, posterior_shape, path_shape",
+    [
+        (nel.decoding.decode1D, np.ones((1, 3)), (3, 0), (0,)),
+        (nel.decoding.decode2D, np.ones((1, 2, 3)), (3, 2, 0), (2, 0)),
+    ],
+    ids=["1D", "2D"],
+)
+def test_decode_returns_empty_posterior_when_no_full_bins_fit(
+    decode, ratemap, posterior_shape, path_shape
+):
+    spikes = nel.SpikeTrainArray([0.05], support=nel.EpochArray([0, 0.1]), fs=1000)
+    binned = spikes.bin(ds=0.5)
+
+    posterior, lengths, mode_path, mean_path = decode(binned, ratemap)
+
+    assert posterior.shape == posterior_shape
+    np.testing.assert_array_equal(lengths, [0])
+    assert mode_path.shape == mean_path.shape == path_shape
+
+
 @pytest.mark.parametrize("ndim", [1, 2], ids=["1D", "2D"])
 @pytest.mark.parametrize("n_bins", [1, 2, 3, 5])
 def test_decode_window_uses_observed_duration(ndim, n_bins):
