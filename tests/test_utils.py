@@ -1,10 +1,12 @@
 import numpy as np
 import pytest
 
+from nelpy import core
 from nelpy.utils import (
     PrettyBytes,
     PrettyDuration,
     PrettyInt,
+    collapse_time,
     find_nearest_idx,
     find_nearest_indices,
     find_threshold_crossing_events,
@@ -24,6 +26,238 @@ from nelpy.utils import (
     swap_cols,
     swap_rows,
 )
+
+
+@pytest.mark.parametrize("gap", [0, 0.25])
+def test_collapse_time_epochs(gap):
+    epochs = core.EpochArray([[2, 3], [5, 7], [10, 11]], label="recording")
+
+    collapsed = collapse_time(epochs, gap=gap)
+
+    expected = [[0, 4]] if gap == 0 else [[0, 1], [1.25, 3.25], [3.5, 4.5]]
+    np.testing.assert_allclose(collapsed.data, expected)
+    np.testing.assert_array_equal(epochs.data, [[2, 3], [5, 7], [10, 11]])
+    assert collapsed.label == "recording"
+
+
+@pytest.mark.parametrize(
+    "array_type", [core.RegularlySampledAnalogSignalArray, core.PositionArray]
+)
+def test_collapse_time_signals_keep_sample_offsets(array_type):
+    support = core.EpochArray([[2, 3], [5, 6], [8, 9]])
+    signal = array_type(
+        [[1, 2, 3, 4]],
+        abscissa_vals=[2.25, 2.75, 8.25, 8.75],
+        fs=2,
+        support=support,
+        labels=["position"],
+        abscissa=core.TemporalAbscissa(support=support),
+    )
+
+    collapsed = collapse_time(signal, gap=0.5)
+
+    assert type(collapsed) is array_type
+    np.testing.assert_allclose(collapsed.abscissa_vals, [0.25, 0.75, 3.25, 3.75])
+    np.testing.assert_array_equal(collapsed.support.data, [[0, 1], [1.5, 2.5], [3, 4]])
+    np.testing.assert_array_equal(collapsed.lengths, [2, 0, 2])
+    np.testing.assert_array_equal(collapsed.data, signal.data)
+    np.testing.assert_array_equal(collapsed.labels, signal.labels)
+    np.testing.assert_array_equal(signal.abscissa_vals, [2.25, 2.75, 8.25, 8.75])
+    assert collapsed.fs == 2
+
+
+def test_collapse_time_signal_keeps_right_edge_samples():
+    signal = core.AnalogSignalArray(
+        [1, 2, 3, 4],
+        abscissa_vals=[2.5, 3, 7, 7.5],
+        fs=2,
+        support=core.EpochArray([[2, 3], [7, 8]]),
+    )
+
+    collapsed = collapse_time(signal, gap=0.25)
+
+    np.testing.assert_array_equal(collapsed.data, signal.data)
+    np.testing.assert_allclose(collapsed.abscissa_vals, [0.5, 1, 1.25, 1.75])
+
+
+@pytest.mark.parametrize("array_type", [core.EventArray, core.SpikeTrainArray])
+@pytest.mark.parametrize("gap", [0, 0.25])
+def test_collapse_time_event_arrays(array_type, gap):
+    events = array_type(
+        [[2, 2.5, 7], [7.5], []],
+        support=core.EpochArray([[2, 3], [5, 6], [7, 8]]),
+        fs=123,
+        series_ids=[5, 8, 9],
+        series_labels=["first", "second", "silent"],
+        series_tags={"region": "CA1"},
+    )
+
+    collapsed = collapse_time(events, gap=gap)
+
+    assert type(collapsed) is array_type
+    np.testing.assert_allclose(collapsed.data[0], [0, 0.5, 2 + 2 * gap])
+    np.testing.assert_allclose(collapsed.data[1], [2.5 + 2 * gap])
+    assert collapsed.data[2].size == 0
+    assert collapsed.support.n_intervals == (1 if gap == 0 else 3)
+    assert collapsed.support.stop == 3 + 2 * gap
+    assert collapsed.fs == 123
+    assert collapsed.series_ids == events.series_ids
+    assert collapsed.series_labels == events.series_labels
+    assert collapsed.series_tags == events.series_tags
+    np.testing.assert_array_equal(events.data[0], [2, 2.5, 7])
+
+
+@pytest.mark.parametrize(
+    "array_type", [core.ValueEventArray, core.MarkedSpikeTrainArray]
+)
+def test_collapse_time_value_events_keep_values(array_type):
+    events = array_type(
+        events=[[2.25, 7.25, 7.5], [2.75, 7.75]],
+        values=[[[1, 2], [3, 4], [5, 6]], [[7, 8], [9, 10]]],
+        support=core.EpochArray([[2, 3], [7, 8]]),
+        fs=100,
+    )
+
+    collapsed = collapse_time(events)
+
+    assert type(collapsed) is array_type
+    np.testing.assert_allclose(collapsed.events[0], [0.25, 1.25, 1.5])
+    np.testing.assert_allclose(collapsed.events[1], [0.75, 1.75])
+    np.testing.assert_array_equal(collapsed.values[0], events.values[0])
+    np.testing.assert_array_equal(collapsed.values[1], events.values[1])
+
+
+def test_collapse_time_stateful_values_keep_the_state_at_joins():
+    events = core.StatefulValueEventArray(
+        events=[[2.25, 2.5, 7, 7.25]],
+        values=[[1, 2, 3, 4]],
+        states=[[10, 20, 30, 40]],
+        support=core.EpochArray([[2, 3], [7, 8]]),
+        fs=100,
+    )
+
+    collapsed = collapse_time(events)
+
+    np.testing.assert_allclose(collapsed.events[0], [0.25, 0.5, 1, 1.25])
+    np.testing.assert_array_equal(collapsed.values[0], events.values[0])
+    np.testing.assert_array_equal(collapsed.state_kinds[0], [0, 1, 1, 2, 1, 1, 2])
+    np.testing.assert_allclose(collapsed.state_events[0], [0, 0.25, 0.5, 1, 1, 1.25, 2])
+    np.testing.assert_allclose(
+        collapsed(0.9, 1, 1.25).squeeze(), [[2, 20], [3, 30], [4, 40]]
+    )
+
+
+@pytest.mark.parametrize(
+    "array_type", [core.BinnedEventArray, core.BinnedSpikeTrainArray]
+)
+@pytest.mark.parametrize("gap", [0, 0.25])
+def test_collapse_time_binned_event_arrays(array_type, gap):
+    source_type = (
+        core.SpikeTrainArray
+        if array_type is core.BinnedSpikeTrainArray
+        else core.EventArray
+    )
+    source = source_type(
+        [[2.25, 2.75, 7.25, 7.5, 7.75, 8.1]],
+        support=core.EpochArray([[2, 3], [7, 8.25]]),
+        fs=100,
+    )
+    binned = array_type(source, ds=0.5)
+    _ = binned._midpoints  # Populate the cache before changing epoch boundaries.
+
+    collapsed = collapse_time(binned, gap=gap)
+
+    assert type(collapsed) is array_type
+    np.testing.assert_array_equal(collapsed.data, binned.data)
+    np.testing.assert_allclose(
+        collapsed.bin_centers, [0.25, 0.75, 1.25 + gap, 1.75 + gap]
+    )
+    np.testing.assert_allclose(
+        collapsed.eventarray.data[0], [0.25, 0.75, 1.25 + gap, 1.5 + gap, 1.75 + gap]
+    )
+    np.testing.assert_allclose(
+        collapsed.eventarray.support.data, collapsed.support.data
+    )
+    np.testing.assert_allclose(source.data[0], [2.25, 2.75, 7.25, 7.5, 7.75, 8.1])
+    if gap == 0:
+        np.testing.assert_allclose(collapsed.bins, [0, 0.5, 1, 1.5, 2])
+        np.testing.assert_array_equal(collapsed.binned_support, [[0, 3]])
+        np.testing.assert_allclose(collapsed._midpoints, [2])
+        np.testing.assert_array_equal(collapsed[0].data, binned.data)
+    else:
+        np.testing.assert_allclose(collapsed.bins, [0, 0.5, 1, 1.25, 1.75, 2.25])
+        np.testing.assert_array_equal(collapsed.binned_support, [[0, 1], [2, 3]])
+
+
+@pytest.mark.parametrize("gap", [0, 0.25])
+def test_collapse_time_binned_values_joins_at_bin_edges(gap):
+    events = core.ValueEventArray(
+        events=[[2, 2.8, 2.95, 5.1, 7, 7.75, 8.1]],
+        values=[[1, 2, 3, 4, 5, 6, 7]],
+        support=core.EpochArray([[2, 3.25], [5, 5.25], [7, 8.25]]),
+        fs=100,
+    )
+    binned = core.BinnedValueEventArray(events, ds=0.5, method=np.sum)
+
+    collapsed = collapse_time(binned, gap=gap)
+
+    np.testing.assert_array_equal(collapsed.data, binned.data)
+    np.testing.assert_allclose(
+        collapsed.bin_centers, [0.25, 0.75, 1.25 + gap, 1.75 + gap]
+    )
+    np.testing.assert_allclose(collapsed.bins, [0, 0.5, 1 + gap, 1.5 + gap, 2 + gap])
+    np.testing.assert_allclose(
+        collapsed.vea.events[0], [0, 0.8, 0.95, 1 + gap, 1.75 + gap]
+    )
+    np.testing.assert_array_equal(collapsed.vea.values[0], [1, 2, 3, 5, 6])
+    np.testing.assert_array_equal(collapsed.lengths, [4] if gap == 0 else [2, 2])
+    assert collapsed.method is np.sum
+    np.testing.assert_allclose(binned.support.data, [[2, 3.25], [5, 5.25], [7, 8.25]])
+
+
+def test_collapse_time_binned_values_after_slicing():
+    events = core.ValueEventArray(
+        events=[[2.2, 2.7, 3.2, 3.7]],
+        values=[[1, 2, 3, 4]],
+        support=core.EpochArray([2, 4]),
+        fs=100,
+    )
+    binned = core.BinnedValueEventArray(events, ds=0.5, method=np.sum)
+    selected = binned[core.EpochArray([[2, 2.5], [3.5, 4]])]
+
+    collapsed = collapse_time(selected)
+
+    np.testing.assert_allclose(collapsed.bins, [0, 0.5, 1])
+    np.testing.assert_allclose(collapsed.vea.events[0], [0.2, 0.7])
+    np.testing.assert_array_equal(collapsed.data[0, :, 0], [1, 4])
+
+
+@pytest.mark.parametrize(
+    "array_type",
+    [
+        core.EpochArray,
+        core.AnalogSignalArray,
+        core.SpikeTrainArray,
+        core.BinnedSpikeTrainArray,
+        core.ValueEventArray,
+    ],
+)
+def test_collapse_time_empty_returns_copy(array_type):
+    obj = array_type(empty=True)
+
+    collapsed = collapse_time(obj)
+
+    assert collapsed is not obj
+    assert type(collapsed) is array_type
+    assert collapsed.isempty
+
+
+def test_collapse_time_rejects_invalid_inputs():
+    with pytest.raises(TypeError, match="unsupported type"):
+        collapse_time([1, 2, 3])
+    for gap in [-1, np.nan, np.inf]:
+        with pytest.raises(ValueError, match="gap must be finite and nonnegative"):
+            collapse_time(core.EpochArray([2, 3]), gap=gap)
 
 
 class TestLinearMerge:
