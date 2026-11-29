@@ -107,6 +107,19 @@ def test_collapse_time_event_arrays(array_type, gap):
     np.testing.assert_array_equal(events.data[0], [2, 2.5, 7])
 
 
+def test_collapse_time_spikes_preserves_precision_at_large_epoch_starts():
+    far = float(2**52)
+    spikes = core.SpikeTrainArray(
+        [10.5, far, far + 1],
+        support=core.EpochArray([[10, 11], [far, far + 2]]),
+        fs=100,
+    )
+
+    collapsed = collapse_time(spikes, gap=0.25)
+
+    np.testing.assert_array_equal(collapsed.data[0], [0.5, 1.25, 2.25])
+
+
 @pytest.mark.parametrize(
     "array_type", [core.ValueEventArray, core.MarkedSpikeTrainArray]
 )
@@ -158,8 +171,8 @@ def test_collapse_time_binned_event_arrays(array_type, gap):
         else core.EventArray
     )
     source = source_type(
-        [[2.25, 2.75, 7.25, 7.5, 7.75, 8.1]],
-        support=core.EpochArray([[2, 3], [7, 8.25]]),
+        [[2.25, 2.75, 3.1, 7.25, 7.5, 7.75, 8.1]],
+        support=core.EpochArray([[2, 3.25], [7, 8.25]]),
         fs=100,
     )
     binned = array_type(source, ds=0.5)
@@ -178,7 +191,7 @@ def test_collapse_time_binned_event_arrays(array_type, gap):
     np.testing.assert_allclose(
         collapsed.eventarray.support.data, collapsed.support.data
     )
-    np.testing.assert_allclose(source.data[0], [2.25, 2.75, 7.25, 7.5, 7.75, 8.1])
+    np.testing.assert_allclose(source.data[0], [2.25, 2.75, 3.1, 7.25, 7.5, 7.75, 8.1])
     if gap == 0:
         np.testing.assert_allclose(collapsed.bins, [0, 0.5, 1, 1.5, 2])
         np.testing.assert_array_equal(collapsed.binned_support, [[0, 3]])
