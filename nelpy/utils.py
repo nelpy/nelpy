@@ -2708,6 +2708,37 @@ def collapse_time(obj, gap=0):
         edges and keep their original counts or aggregates. Their source
         events are restricted to the time covered by the bins. Empty
         objects with no time axis are copied.
+
+    Examples
+    --------
+    Collapse two one-second epochs into a two-second spike train.
+
+    >>> from nelpy import EpochArray, SpikeTrainArray
+    >>> from nelpy.utils import collapse_time
+    >>> spikes = SpikeTrainArray(
+    ...     [2.25, 2.75, 7.75], support=EpochArray([[2, 3], [7, 8]]), fs=100
+    ... )
+    >>> collapsed = collapse_time(spikes)
+    >>> collapsed.support.data.tolist()
+    [[0.0, 2.0]]
+    >>> collapsed.data[0].tolist()
+    [0.25, 0.75, 1.75]
+
+    Leave a quarter-second gap between the epochs.
+
+    >>> spaced = collapse_time(spikes, gap=0.25)
+    >>> spaced.support.data.tolist()
+    [[0.0, 1.0], [1.25, 2.25]]
+    >>> spaced.data[0].tolist()
+    [0.25, 0.75, 2.0]
+
+    Join half-second bins while retaining their spike counts.
+
+    >>> binned = collapse_time(spikes.bin(ds=0.5))
+    >>> binned.bins.tolist()
+    [0.0, 0.5, 1.0, 1.5, 2.0]
+    >>> binned.data[0].tolist()
+    [1, 1, 0, 1]
     """
     if not np.isfinite(gap) or gap < 0:
         raise ValueError("gap must be finite and nonnegative")
