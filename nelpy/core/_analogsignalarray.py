@@ -2275,6 +2275,8 @@ class RegularlySampledAnalogSignalArray:
                 "'at' and 'n_samples' cannot be used at the same time"
             )
         else:
+            if self.support.isempty:
+                raise ValueError("Cannot sample an empty support")
             starts, stops = self.support.data.T
             duration_ends = np.cumsum(stops - starts)
             duration_starts = np.r_[0.0, duration_ends[:-1]]

@@ -37,6 +37,13 @@ class TestRegularlySampledAnalogSignalArray:
         samples = signal.asarray(n_samples=5)
         np.testing.assert_allclose(samples.xvals, [0, 0.5, 10, 10.5, 11])
         np.testing.assert_allclose(samples.yvals, [[0, 0.5, 10, 10.5, 10.5]])
+        np.testing.assert_allclose(signal.asarray(n_samples=1).xvals, [0])
+        with pytest.raises(ValueError, match="No points were requested"):
+            signal.asarray(n_samples=0)
+
+    def test_asarray_n_samples_rejects_empty_support(self):
+        with pytest.raises(ValueError, match="empty support"):
+            nel.AnalogSignalArray(empty=True).asarray(n_samples=2)
 
     def test_copy(self):
         data = np.arange(100)
