@@ -214,6 +214,71 @@ class TestSpikeTrainArray:
 
 
 class TestBinnedSpikeTrainArray:
+    def test_bin_uses_half_open_edges(self):
+        spikes = nel.SpikeTrainArray(
+            [[0, 0.5, 0.5, 1, 2, 2.5, 3], [0.25, 1, 2.75]],
+            support=nel.EpochArray([[0, 1.25], [2, 3.25]]),
+            fs=1000,
+        )
+
+        binned = spikes.bin(ds=0.5)
+
+        np.testing.assert_array_equal(binned.data, [[1, 2, 1, 1], [1, 0, 0, 1]])
+        np.testing.assert_array_equal(binned.bins, [0, 0.5, 1, 2, 2.5, 3])
+
+    @pytest.mark.parametrize(
+        "start, stop, ds, n_bins",
+        [
+            (0, 0.3, 0.1, 3),
+            (2, 2.3, 0.1, 3),
+            (-0.3, 0, 0.1, 3),
+            (0.2, 0.3, 0.1, 1),
+            (0.3, 15.7, 1.1, 14),
+        ],
+    )
+    def test_bin_keeps_full_decimal_width_bins(self, start, stop, ds, n_bins):
+        spikes = nel.SpikeTrainArray(
+            start + (np.arange(n_bins) + 0.5) * ds,
+            support=nel.EpochArray([start, stop]),
+            fs=1000,
+        )
+
+        binned = spikes.bin(ds=ds)
+
+        np.testing.assert_array_equal(binned.data, np.ones((1, n_bins), dtype=int))
+        np.testing.assert_allclose(binned.bins, np.linspace(start, stop, n_bins + 1))
+        assert binned.support.stop <= stop
+
+    def test_bin_drops_genuinely_partial_decimal_width_bin(self):
+        spikes = nel.SpikeTrainArray(
+            [0.05, 0.15, 0.25], support=nel.EpochArray([0, 0.2999999]), fs=1000
+        )
+
+        binned = spikes.bin(ds=0.1)
+
+        np.testing.assert_array_equal(binned.data, [[1, 1]])
+        np.testing.assert_allclose(binned.bins, [0, 0.1, 0.2])
+
+    @pytest.mark.parametrize("bounds", [[[0, 0.1], [1, 1.1]], []])
+    def test_bin_returns_empty_when_no_full_bins_fit(self, bounds):
+        spikes = nel.SpikeTrainArray(
+            [[0.05], [1.05]],
+            support=nel.EpochArray(bounds),
+            series_ids=[12, 34],
+            fs=1000,
+        )
+        original_support = spikes.support.data
+
+        binned = spikes.bin(ds=0.5)
+
+        assert binned.isempty
+        assert binned.support.isempty
+        assert binned.series_ids == [12, 34]
+        assert binned.data.shape == (2, 0)
+        assert binned.bins.size == binned.bin_centers.size == 0
+        assert binned.binned_support.shape == (0, 2)
+        np.testing.assert_array_equal(spikes.support.data, original_support)
+
     def test_rebin_rounds_float_ratio_and_drops_partial_group(self):
         st = nel.SpikeTrainArray(
             np.arange(0.05, 0.8, 0.1), support=nel.EpochArray([0, 0.8]), fs=1000
