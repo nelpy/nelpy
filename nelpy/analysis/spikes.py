@@ -144,6 +144,37 @@ def psth(
     >>> result.rate.data.shape
     (1, 1000)
 
+    When the Gaussian width is close to the histogram bin width, binning
+    first can hide a latency difference. Here, each of two units fires once
+    per trial, around 92 and 108 ms after the stimulus, respectively. With
+    20 ms bins, both units' spikes land in the same bin (90 to 110 ms).
+    Smoothing those histograms with a 20 ms Gaussian gives identical curves.
+
+    >>> from scipy.ndimage import gaussian_filter1d
+    >>> ds = sigma = 0.02
+    >>> starts = 2 * np.arange(20)
+    >>> events = starts + 0.25  # stimulus occurs 250 ms into each trial window
+    >>> jitter = np.linspace(-0.001, 0.001, starts.size)
+    >>> latencies = np.array([0.092, 0.108])[:, None] + jitter
+    >>> support = nel.EpochArray(np.column_stack((starts, starts + 0.5)))
+    >>> spikes = nel.SpikeTrainArray(events + latencies, support=support, fs=1000)
+    >>> direct = psth(spikes, ds=ds, sigma=sigma).rate
+    >>> centers = direct.abscissa_vals - 0.25  # express times relative to stimulus
+    >>> edges = np.arange(26) * ds - 0.25
+    >>> hist = np.array([np.histogram(unit, edges)[0] for unit in latencies])
+    >>> hist = hist / (starts.size * ds)  # spikes per trial per second
+    >>> smoothed = gaussian_filter1d(hist, sigma / ds, axis=1, mode="constant")
+    >>> np.array_equal(smoothed[0], smoothed[1])
+    True
+    >>> (1000 * (smoothed @ centers) / smoothed.sum(axis=1)).round(1).tolist()
+    [100.0, 100.0]
+    >>> (1000 * (direct.data @ centers) / direct.data.sum(axis=1)).round(1).tolist()
+    [92.0, 108.0]
+
+    Both curves are evaluated on the same grid. The difference comes from
+    centering kernels on the observed spike times. A histogram with bins much
+    finer than the kernel width can also approximate the direct estimator.
+
     """
     if not isinstance(spiketrain, core.SpikeTrainArray):
         raise TypeError("spiketrain must be a SpikeTrainArray")
