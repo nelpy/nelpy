@@ -156,6 +156,28 @@ class TestKernelRate:
         np.testing.assert_allclose(rate.abscissa_vals, [0.25, 0.45])
         assert np.all(rate.data > 0)
 
+    @pytest.mark.parametrize("spikes", [[0.3125], [0.3125, 0.125]])
+    def test_one_full_bin_preserves_the_sample_and_unit_axes(self, spikes):
+        stop, ds, sigma = 0.375, 0.25, 0.125
+        labels = [f"unit {i}" for i in range(len(spikes))]
+        st = nel.SpikeTrainArray(
+            [[spike] for spike in spikes],
+            support=nel.EpochArray([0, stop]),
+            unit_labels=labels,
+            fs=1000,
+        )
+
+        rate = nel.utils.kernel_rate(st, ds=ds, sigma=sigma)
+
+        center = ds / 2
+        mass = norm.cdf((stop - center) / sigma) - norm.cdf(-center / sigma)
+        expected = norm.pdf(center, loc=spikes, scale=sigma) / mass
+        np.testing.assert_allclose(rate.data, expected[:, None])
+        np.testing.assert_array_equal(rate.abscissa_vals, [center])
+        np.testing.assert_array_equal(rate.support.data, [[0, ds]])
+        np.testing.assert_array_equal(rate.labels, labels)
+        assert rate.fs == 1 / ds
+
     @pytest.mark.parametrize(
         ("kwargs", "match"),
         [
