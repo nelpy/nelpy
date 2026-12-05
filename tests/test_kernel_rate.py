@@ -27,6 +27,19 @@ def _exact_cost(spikes_by_interval, width):
     return cost
 
 
+@pytest.mark.parametrize(
+    "estimate",
+    [
+        nel.utils.kernel_bandwidth,
+        lambda st: nel.utils.kernel_rate(st, ds=0.01, sigma=0.1),
+    ],
+    ids=["kernel_bandwidth", "kernel_rate"],
+)
+def test_rejects_empty_spike_train(estimate):
+    with pytest.raises(ValueError, match="requires a non-empty spike train"):
+        estimate(nel.SpikeTrainArray(empty=True))
+
+
 class TestKernelRate:
     def test_single_spike_gives_normalized_truncated_gaussian(self):
         st = nel.SpikeTrainArray([0.5], support=nel.EpochArray([0, 1]), fs=1000)
@@ -105,11 +118,51 @@ class TestKernelRate:
         assert np.all(rate.data[0, rate.abscissa_vals > 1.05] == 0)
         assert rate.data[0, rate.abscissa_vals < 1].max() > 0
 
+    @pytest.mark.parametrize("edge_correction", [False, True])
+    def test_tail_spike_contributes_on_the_original_epoch(self, edge_correction):
+        support = nel.EpochArray([[0, 1.125], [1.25, 1.375], [1.5, 2.5]])
+        tail_spike = 1.0625
+        ds = sigma = 0.25
+        truncate = 3
+        st = nel.SpikeTrainArray([tail_spike, 1.3125], support=support, fs=1000)
+
+        rate = nel.utils.kernel_rate(
+            st, ds=ds, sigma=sigma, truncate=truncate, edge_correction=edge_correction
+        )
+
+        binned = st.bin(ds=ds)
+        np.testing.assert_array_equal(rate.abscissa_vals, binned.bin_centers)
+        np.testing.assert_array_equal(rate.support.data, [[0, 1], [1.5, 2.5]])
+        centers = rate.abscissa_vals[:4]
+        lags = centers - tail_spike
+        density = np.where(
+            np.abs(lags) <= truncate * sigma, norm.pdf(lags, scale=sigma), 0
+        )
+        if edge_correction:
+            lower = np.maximum(-centers / sigma, -truncate)
+            upper = np.minimum((1.125 - centers) / sigma, truncate)
+            mass = norm.cdf(upper) - norm.cdf(lower)
+        else:
+            mass = erf(truncate / np.sqrt(2))
+        np.testing.assert_allclose(rate.data[0, :4], density / mass)
+        np.testing.assert_array_equal(rate.data[0, 4:], np.zeros(4))
+
+    def test_uses_bin_grid_when_epoch_durations_round_below_ds(self):
+        support = nel.EpochArray([[0.2, 0.3], [0.4, 0.5]])
+        st = nel.SpikeTrainArray([0.25, 0.45], support=support, fs=1000)
+
+        rate = nel.utils.kernel_rate(st, ds=0.1, sigma=0.05)
+
+        np.testing.assert_allclose(rate.abscissa_vals, [0.25, 0.45])
+        assert np.all(rate.data > 0)
+
     @pytest.mark.parametrize(
         ("kwargs", "match"),
         [
             ({"ds": 0, "sigma": 0.1}, "ds must be positive"),
             ({"ds": 0.01, "sigma": -0.1}, "sigma must be positive"),
+            ({"ds": 0.01, "sigma": np.nan}, "sigma must be positive"),
+            ({"ds": 0.01, "sigma": np.inf}, "sigma must be positive"),
             ({"ds": 0.01, "sigma": [0.1, 0.2]}, "one value per unit"),
             ({"ds": 0.01, "sigma": 0.1, "truncate": 0}, "truncate must be positive"),
             ({"ds": 2, "sigma": 0.1}, "longer than every support interval"),
@@ -131,7 +184,7 @@ class TestKernelRate:
 class TestKernelBandwidth:
     def test_matches_exact_pairwise_cost_within_each_interval(self):
         rng = np.random.default_rng(2)
-        support = nel.EpochArray([[0, 20], [25, 40]])
+        support = nel.EpochArray([[0, 20], [21, 24], [25, 40]])
         units = []
         for _ in range(2):
             first = _inhomogeneous_poisson(rng, 20)
@@ -172,6 +225,25 @@ class TestKernelBandwidth:
         assert bandwidths.shape == (3,)
         assert np.isfinite(bandwidths[0])
         assert np.isnan(bandwidths[1:]).all()
+
+    @pytest.mark.parametrize("add_active_unit", [False, True])
+    def test_selected_bandwidths_work_with_sparse_units(self, add_active_unit):
+        spikes = [[0.3], []]
+        if add_active_unit:
+            spikes.append([0.1, 0.2, 0.6, 0.65, 0.7])
+        st = nel.SpikeTrainArray(spikes, support=nel.EpochArray([0, 1]), fs=1000)
+        ds = 0.01
+        bandwidths = nel.utils.kernel_bandwidth(st)
+        expected_widths = np.where(np.isnan(bandwidths), ds, bandwidths)
+
+        rate = nel.utils.kernel_rate(st, ds=ds, sigma=bandwidths)
+        explicit = nel.utils.kernel_rate(st, ds=ds, sigma=expected_widths)
+
+        np.testing.assert_allclose(rate.data, explicit.data)
+        assert np.isfinite(rate.data).all()
+        assert rate.data[0].max() > 0
+        np.testing.assert_array_equal(rate.data[1], np.zeros(rate.data.shape[1]))
+        assert np.isnan(bandwidths[:2]).all()
 
     @pytest.mark.parametrize(
         ("candidates", "match"),

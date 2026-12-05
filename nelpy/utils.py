@@ -2018,9 +2018,9 @@ def kernel_rate(st, *, ds, sigma, truncate=4, edge_correction=True):
     """Estimate firing rates by placing a Gaussian kernel on every spike time.
 
     Each spike contributes a Gaussian density centered on its exact time, so the
-    estimate is non-negative without first rounding spikes into bins. Rates are evaluated at the bin centers of
-    ``st.bin(ds=ds)`` and only spikes from the same support interval contribute
-    to an estimate.
+    estimate is non-negative without first rounding spikes into bins. Rates are
+    evaluated at the bin centers of ``st.bin(ds=ds)``. Spikes in the original
+    support interval can contribute even if they fall beyond its last full bin.
 
     Parameters
     ----------
@@ -2031,15 +2031,16 @@ def kernel_rate(st, *, ds, sigma, truncate=4, edge_correction=True):
     sigma : float or array-like
         Standard deviation of the Gaussian kernel, in the units of the spike
         times. Either one value for all units or one value per unit, e.g. the
-        output of :func:`kernel_bandwidth`.
+        output of :func:`kernel_bandwidth`. A NaN for a unit with fewer than two
+        spikes uses ``ds`` as the bandwidth. Units with no spikes have zero rate.
     truncate : float, optional
         Truncate the kernel at this many standard deviations. The truncated
         kernel is renormalized to unit area. Default is 4.
     edge_correction : bool, optional
         If True (default), normalize at each evaluation point by the kernel
-        mass inside its support interval. This corrects boundary bias for a
-        locally constant rate; it does not guarantee preservation of spike count. If False, kernel mass outside the
-        support is discarded.
+        mass inside the original support interval. This corrects boundary bias
+        for a locally constant rate without guaranteeing preservation of spike
+        count. If False, apply no adjustment for the support boundaries.
 
     Returns
     -------
@@ -2071,23 +2072,30 @@ def kernel_rate(st, *, ds, sigma, truncate=4, edge_correction=True):
         raise ValueError(
             "ds and truncate must be scalars, and sigma a scalar or one value per unit"
         )
-    for name, values in [("ds", ds), ("sigma", sigmas), ("truncate", truncate)]:
-        if not np.all(np.isfinite(values)) or np.any(np.asarray(values) <= 0):
+    for name, value in [("ds", ds), ("truncate", truncate)]:
+        if not np.isfinite(value) or value <= 0:
             raise ValueError(f"{name} must be positive and finite")
+    sigmas[np.isnan(sigmas) & (st.n_events < 2)] = ds
+    if not np.all(np.isfinite(sigmas)) or np.any(sigmas <= 0):
+        raise ValueError("sigma must be positive and finite")
 
-    if np.all(np.diff(st.support.data, axis=1) < ds):
-        raise ValueError("ds is longer than every support interval")
     bst = st.bin(ds=ds)
+    if bst.isempty:
+        raise ValueError("ds is longer than every support interval")
     centers = bst.bin_centers
     rates = np.empty((st.n_series, centers.size))
     kernel_mass = erf(truncate / np.sqrt(2))
     widths = sigmas[:, np.newaxis]
-    stops = np.cumsum(bst.lengths)
-    intervals = bst.support.data
-    for (start, stop), spikes, last, n_bins in zip(
-        intervals, _spikes_by_interval(st, intervals), stops, bst.lengths
+    intervals = st.support.data
+    original_intervals = iter(zip(intervals, _spikes_by_interval(st, intervals)))
+    for (binned_start, binned_stop), (first, last) in zip(
+        bst.support.data, bst.binned_support
     ):
-        grid = centers[last - n_bins : last]
+        (start, stop), spikes = next(original_intervals)
+        # Binning skips epochs with no full bin and starts each grid at its epoch onset.
+        while start != binned_start or stop < binned_stop:
+            (start, stop), spikes = next(original_intervals)
+        grid = centers[first : last + 1]
         offsets = np.r_[0, np.cumsum([times.size for times in spikes])]
         sums = _gaussian_kernel_sums(
             np.concatenate(spikes), offsets, grid, sigmas, truncate
@@ -2097,7 +2105,7 @@ def kernel_rate(st, *, ds, sigma, truncate=4, edge_correction=True):
             upper = np.minimum((stop - grid) / widths, truncate)
             lower = np.maximum((start - grid) / widths, -truncate)
             rate *= kernel_mass / (ndtr(upper) - ndtr(lower))
-        rates[:, last - n_bins : last] = rate
+        rates[:, first : last + 1] = rate
 
     return core.AnalogSignalArray(
         rates,
@@ -2162,7 +2170,8 @@ def kernel_bandwidth(st, *, candidates=None):
     -------
     np.ndarray
         One bandwidth per unit, suitable as ``sigma`` for :func:`kernel_rate`.
-        NaN for units with fewer than two spikes.
+        NaN for units with fewer than two spikes. When passed to
+        :func:`kernel_rate`, these units use the output spacing as a fallback.
 
     Notes
     -----
