@@ -2207,7 +2207,8 @@ class RegularlySampledAnalogSignalArray:
         at : array_like, optional
             Array of points to evaluate array at. If None, uses self._abscissa_vals.
         n_samples : int, optional
-            Number of points to interpolate at, distributed uniformly from support start to stop.
+            Number of points to interpolate at, spaced uniformly over the
+            elapsed time inside the support intervals, excluding gaps.
         split_by_interval : bool, optional
             If True, separate arrays by intervals and return in a list.
         kind : str, optional
@@ -2274,7 +2275,16 @@ class RegularlySampledAnalogSignalArray:
                 "'at' and 'n_samples' cannot be used at the same time"
             )
         else:
-            at = np.linspace(self.support.start, self.support.stop, n_samples)
+            starts, stops = self.support.data.T
+            duration_ends = np.cumsum(stops - starts)
+            duration_starts = np.r_[0.0, duration_ends[:-1]]
+            offsets = np.linspace(0, duration_ends[-1], n_samples)
+            intervals = np.minimum(
+                np.searchsorted(duration_ends, offsets, side="right"),
+                len(starts) - 1,
+            )
+            at = starts[intervals] + (offsets - duration_starts[intervals])
+            at = np.minimum(at, stops[intervals])
 
         at = np.atleast_1d(at)
         if at.ndim > 1:
