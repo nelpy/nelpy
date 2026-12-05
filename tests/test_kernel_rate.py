@@ -55,7 +55,16 @@ class TestKernelRate:
         np.testing.assert_allclose(rate.data[0], expected, atol=1e-12)
         assert rate.data.sum() * 0.001 == pytest.approx(1)
 
-    def test_matches_direct_kernel_sum_per_unit_and_interval(self):
+    @pytest.mark.parametrize("implementation", ["compiled", "python"])
+    def test_matches_direct_kernel_sum_per_unit_and_interval(
+        self, implementation, monkeypatch
+    ):
+        if implementation == "python":
+            # Run the same numerical check through the source coverage.py can trace.
+            kernel = nel.utils._gaussian_kernel_sums
+            monkeypatch.setattr(
+                nel.utils, "_gaussian_kernel_sums", getattr(kernel, "py_func", kernel)
+            )
         rng = np.random.default_rng(0)
         support = nel.EpochArray([[0, 3], [4, 6]])
         spikes = [np.sort(rng.uniform(0, 6, n)) for n in (40, 15, 3)]
