@@ -4,6 +4,7 @@ from scipy.special import erf
 from scipy.stats import norm
 
 import nelpy as nel
+import nelpy.plotting as npl
 
 
 def _inhomogeneous_poisson(rng, duration, peak=35.0):
@@ -48,12 +49,53 @@ def _exact_cost(spikes_by_interval, width):
     ],
     ids=["kernel_bandwidth", "kernel_rate"],
 )
-def test_rejects_empty_spike_train(estimate):
+@pytest.mark.parametrize("with_units", [False, True], ids=["no-units", "no-support"])
+def test_rejects_empty_spike_train(estimate, with_units):
+    if with_units:
+        st = nel.SpikeTrainArray([[], []], support=nel.EpochArray(empty=True), fs=1000)
+    else:
+        st = nel.SpikeTrainArray(empty=True)
+
     with pytest.raises(ValueError, match="requires a non-empty spike train"):
-        estimate(nel.SpikeTrainArray(empty=True))
+        estimate(st)
+
+
+def test_fully_silent_recording_preserves_units_and_sample_grid():
+    support = nel.EpochArray([0, 1])
+    st = nel.SpikeTrainArray(
+        [[], []], support=support, fs=1000, unit_labels=["first", "second"]
+    )
+
+    bandwidths = nel.utils.kernel_bandwidth(st)
+    rate = nel.utils.kernel_rate(st, ds=0.5, sigma=bandwidths)
+
+    np.testing.assert_array_equal(bandwidths, [np.nan, np.nan])
+    np.testing.assert_array_equal(rate.data, np.zeros((2, 2)))
+    np.testing.assert_array_equal(rate.abscissa_vals, [0.25, 0.75])
+    np.testing.assert_array_equal(rate.support.data, support.data)
+    np.testing.assert_array_equal(rate.labels, st.series_labels)
 
 
 class TestKernelRate:
+    def test_event_array_labels_and_default_plot_units(self):
+        import matplotlib.pyplot as plt
+
+        events = nel.EventArray(
+            [[0.25], [0.75]],
+            support=nel.EpochArray([0, 1]),
+            fs=1000,
+            series_labels=["start", "stop"],
+        )
+        rate = nel.utils.kernel_rate(events, ds=0.1, sigma=0.1)
+
+        np.testing.assert_array_equal(rate.labels, events.series_labels)
+        fig, ax = plt.subplots()
+        try:
+            npl.plot(rate, ax=ax)
+            assert ax.get_ylabel() == "firing rate (Hz)"
+        finally:
+            plt.close(fig)
+
     def test_single_spike_gives_normalized_truncated_gaussian(self):
         st = nel.SpikeTrainArray([0.5], support=nel.EpochArray([0, 1]), fs=1000)
 
@@ -226,6 +268,66 @@ class TestKernelRate:
 
 
 class TestKernelBandwidth:
+    def test_two_spikes_with_widely_spaced_candidates_skip_fft(self, monkeypatch):
+        spikes = np.array([0.1, 0.7])
+        st = nel.SpikeTrainArray(spikes, support=nel.EpochArray([0, 1]), fs=1000)
+        widths = np.array([1e-6, 1.0])
+
+        def reject_fft(*args, **kwargs):
+            pytest.fail("A two-spike interval should use direct pairwise scoring")
+
+        monkeypatch.setattr(np.fft, "rfft", reject_fft)
+
+        bandwidth = nel.utils.kernel_bandwidth(st, candidates=widths)
+
+        exact = [_exact_cost([spikes], width) for width in widths]
+        np.testing.assert_array_equal(bandwidth, [widths[np.argmin(exact)]])
+
+    @pytest.mark.parametrize("implementation", ["compiled", "python"])
+    def test_oversized_grid_uses_occupied_bins(self, implementation, monkeypatch):
+        # These spikes fall exactly on the histogram grids. Repeated
+        # timestamps exercise the distinction between self-pairs and pairs
+        # of different spikes in the same bin.
+        spikes = np.repeat(np.arange(80) / 64, 2)
+        support = nel.EpochArray([0, 2])
+        st = nel.SpikeTrainArray(spikes, support=support, fs=1000)
+        widths = np.array([1e-6, 5 / 256, 5 / 128, 5 / 64])
+
+        def reject_fft(*args, **kwargs):
+            pytest.fail("The fine histogram exceeds the FFT size limit")
+
+        monkeypatch.setattr(np.fft, "rfft", reject_fft)
+        if implementation == "python":
+            pair_sum = nel.utils._weighted_histogram_pairs
+            monkeypatch.setattr(
+                nel.utils,
+                "_weighted_histogram_pairs",
+                getattr(pair_sum, "py_func", pair_sum),
+            )
+
+        scores = nel.utils._bandwidth_cost(
+            [spikes], support.data, widths, widths[0] / 5
+        )
+        expected = [_exact_cost([spikes], width) for width in widths]
+
+        np.testing.assert_allclose(scores, expected, rtol=1e-12)
+        np.testing.assert_array_equal(
+            nel.utils.kernel_bandwidth(st, candidates=widths),
+            [widths[np.argmin(expected)]],
+        )
+
+    @pytest.mark.parametrize("n_bins", [483, 512], ids=["odd-fft", "even-fft"])
+    def test_bounded_fft_matches_exact_cost_for_gridded_spikes(self, n_bins):
+        spikes = np.repeat(np.arange(80) / 64, 2)
+        bin_width = 1 / 256
+        widths = np.array([5, 10, 20]) * bin_width
+        intervals = np.array([[0, n_bins * bin_width]])
+
+        scores = nel.utils._bandwidth_cost([spikes], intervals, widths, bin_width)
+
+        expected = [_exact_cost([spikes], width) for width in widths]
+        np.testing.assert_allclose(scores, expected, rtol=1e-12)
+
     def test_matches_exact_pairwise_cost_within_each_interval(self):
         rng = np.random.default_rng(2)
         support = nel.EpochArray([[0, 20], [21, 24], [25, 40]])
