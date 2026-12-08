@@ -2061,7 +2061,7 @@ def kernel_rate(st, *, ds, sigma, truncate=4, edge_correction=True):
     """
     if not isinstance(st, core.EventArray):
         raise NotImplementedError(f"kernel_rate for {type(st)} is not yet supported!")
-    if st.isempty:
+    if st.n_series == 0 or st.support.isempty:
         raise ValueError("kernel_rate requires a non-empty spike train")
 
     try:
@@ -2083,7 +2083,7 @@ def kernel_rate(st, *, ds, sigma, truncate=4, edge_correction=True):
     if bst.isempty:
         raise ValueError("ds is longer than every support interval")
     centers = bst.bin_centers
-    rates = np.empty((st.n_series, centers.size))
+    rates = np.zeros((st.n_series, centers.size))
     kernel_mass = erf(truncate / np.sqrt(2))
     widths = sigmas[:, np.newaxis]
     intervals = st.support.data
@@ -2095,6 +2095,8 @@ def kernel_rate(st, *, ds, sigma, truncate=4, edge_correction=True):
         # Binning skips epochs with no full bin and starts each grid at its epoch onset.
         while start != binned_start or stop < binned_stop:
             (start, stop), spikes = next(original_intervals)
+        if not any(times.size for times in spikes):
+            continue
         grid = centers[first : last + 1]
         offsets = np.r_[0, np.cumsum([times.size for times in spikes])]
         sums = _gaussian_kernel_sums(
@@ -2112,38 +2114,108 @@ def kernel_rate(st, *, ds, sigma, truncate=4, edge_correction=True):
         abscissa_vals=centers,
         fs=1 / ds,
         support=bst.support,
-        labels=st.unit_labels if hasattr(st, "unit_labels") else None,
+        labels=st.series_labels,
+        ordinate=core.AnalogSignalArrayOrdinate(
+            base_unit="Hz", labelstring="firing rate ({})"
+        ),
     )
 
 
-def _bandwidth_cost(spikes_by_interval, intervals, candidates, bin_width):
-    """Shimazaki-Shinomoto cost for each candidate bandwidth, up to a constant.
+# A power of two ensures next_fast_len cannot round an eligible grid past it.
+_MAX_BANDWIDTH_FFT_SIZE = 2**18
+_DIRECT_BANDWIDTH_MAX_SPIKES = 32
 
-    The pairwise kernel sums are evaluated from the power spectrum of a fine
-    spike histogram, so the cost of every candidate needs only one FFT.
-    """
-    n_spikes = sum(spikes.size for spikes in spikes_by_interval)
-    cost = 2 * n_spikes / (np.sqrt(2 * np.pi) * candidates)
+
+def _direct_bandwidth_cost(spikes, candidates):
+    """Evaluate all ordered spike pairs for a small interval."""
+    lags = spikes[:, np.newaxis] - spikes
+    cost = np.empty_like(candidates)
+    for index, width in enumerate(candidates):
+        with np.errstate(over="ignore"):
+            squared_lags = (lags / width) ** 2
+        both = np.exp(-squared_lags / 4).sum() / np.sqrt(2)
+        cross = np.exp(-squared_lags / 2).sum() - spikes.size
+        cost[index] = (both - 2 * cross) / np.sqrt(2 * np.pi) / width
+    return cost
+
+
+@numba.njit(cache=True)
+def _weighted_histogram_pairs(bins, counts, weights):
+    """Sum the kernel weights over ordered pairs of occupied bins."""
+    total = 0.0
+    for i in range(bins.size):
+        count = float(counts[i])
+        total += count * count * weights[0]
+        for j in range(i + 1, bins.size):
+            lag = bins[j] - bins[i]
+            if lag >= weights.size:
+                break
+            total += 2 * count * counts[j] * weights[lag]
+    return total
+
+
+def _sparse_histogram_bandwidth_cost(spikes, candidates):
+    """Use only occupied bins when a dense FFT would exceed the size limit."""
+    bins_per_width = 5
+    # Beyond eight standard deviations of the broader overlap kernel, the
+    # weights are negligible. The lookup stays small for every candidate.
+    radius = int(np.ceil(8 * np.sqrt(2) * bins_per_width))
+    squared_lags = (np.arange(radius + 1) / bins_per_width) ** 2
+    weights = np.exp(-squared_lags / 4) / np.sqrt(2) - 2 * np.exp(-squared_lags / 2)
+    gaps = np.diff(spikes)
+    cost = np.empty_like(candidates)
+    for index, width in enumerate(candidates):
+        # Cap gaps beyond the lookup radius. This keeps bin coordinates
+        # representable even for tiny widths in long recordings.
+        with np.errstate(over="ignore"):
+            steps = np.minimum(gaps / width * bins_per_width, radius + 2)
+        bins = np.floor(np.r_[0.0, np.cumsum(steps)]).astype(np.int64)
+        occupied, counts = np.unique(bins, return_counts=True)
+        pairs = _weighted_histogram_pairs(occupied, counts, weights)
+        # The cross term excludes each spike's contribution to itself.
+        cost[index] = (pairs + 2 * spikes.size) / np.sqrt(2 * np.pi) / width
+    return cost
+
+
+def _fft_bandwidth_cost(spikes, start, n_bins, n_fft, candidates, bin_width):
+    """Approximate all candidate costs with one FFT of a fine histogram."""
+    bins = np.minimum(((spikes - start) / bin_width).astype(int), n_bins - 1)
+    counts = np.bincount(bins, minlength=n_bins).astype(float)
+    power = np.abs(np.fft.rfft(counts, n_fft)) ** 2
+    power[1:] *= 2  # one-sided spectrum
+    if n_fft % 2 == 0:
+        power[-1] /= 2
+    frequencies = np.arange(power.size) / (n_fft * bin_width)
+    cost = 2 * spikes.size / np.sqrt(2 * np.pi) / candidates
+    for index, width in enumerate(candidates):
+        n_keep = np.searchsorted(frequencies, 1.3 / width)
+        gain = np.exp(-2 * (np.pi * width * frequencies[:n_keep]) ** 2)
+        cost[index] += power[:n_keep] @ (gain * gain - 2 * gain) / (n_fft * bin_width)
+    return cost
+
+
+def _bandwidth_cost(spikes_by_interval, intervals, candidates, bin_width):
+    """Evaluate the Shimazaki-Shinomoto objective within support intervals."""
+    cost = np.zeros_like(candidates)
     for spikes, (start, stop) in zip(spikes_by_interval, intervals):
         if spikes.size == 0:
             continue
-        n_bins = max(1, int(np.ceil((stop - start) / bin_width)))
-        bins = np.minimum(((spikes - start) / bin_width).astype(int), n_bins - 1)
-        counts = np.bincount(bins, minlength=n_bins).astype(float)
-        # Zero-padding past the widest kernel keeps the autocorrelation linear.
-        reach = int(np.ceil(5 * np.sqrt(2) * candidates.max() / bin_width))
-        n_fft = next_fast_len(n_bins + reach)
-        power = np.abs(np.fft.rfft(counts, n_fft)) ** 2
-        power[1:] *= 2  # one-sided spectrum
-        if n_fft % 2 == 0:
-            power[-1] /= 2
-        frequencies = np.arange(power.size) / (n_fft * bin_width)
-        for index, width in enumerate(candidates):
-            n_keep = np.searchsorted(frequencies, 1.3 / width)
-            gain = np.exp(-2 * (np.pi * width * frequencies[:n_keep]) ** 2)
-            cost[index] += (
-                power[:n_keep] @ (gain * gain - 2 * gain) / (n_fft * bin_width)
+        if spikes.size <= _DIRECT_BANDWIDTH_MAX_SPIKES:
+            cost += _direct_bandwidth_cost(spikes, candidates)
+            continue
+
+        # Check both the histogram and the padding before allocating either.
+        with np.errstate(over="ignore", divide="ignore"):
+            n_bins = np.ceil((stop - start) / bin_width)
+            padding = np.ceil((candidates[-1] / bin_width) * 5 * np.sqrt(2))
+        if n_bins + padding <= _MAX_BANDWIDTH_FFT_SIZE:
+            n_bins = max(1, int(n_bins))
+            n_fft = next_fast_len(n_bins + int(padding))
+            cost += _fft_bandwidth_cost(
+                spikes, start, n_bins, n_fft, candidates, bin_width
             )
+        else:
+            cost += _sparse_histogram_bandwidth_cost(spikes, candidates)
     return cost
 
 
@@ -2175,8 +2247,14 @@ def kernel_bandwidth(st, *, candidates=None):
 
     Notes
     -----
-    The cost is approximated from a histogram with bins one fifth of the
-    smallest candidate bandwidth.
+    The objective scores full Gaussian kernels without edge correction.
+    `kernel_rate` truncates kernels and applies edge correction by default, so
+    its fitted rate near a boundary can favor a different width.
+
+    Small spike sets use direct pairwise sums. Other sets use a fine histogram
+    with bins one fifth of the smallest candidate width when the padded FFT
+    fits the allocation limit. Larger grids use only the occupied bins, at a
+    bin width of one fifth of each candidate bandwidth.
 
     References
     ----------
@@ -2193,7 +2271,7 @@ def kernel_bandwidth(st, *, candidates=None):
         raise NotImplementedError(
             f"kernel_bandwidth for {type(st)} is not yet supported!"
         )
-    if st.isempty:
+    if st.n_series == 0 or st.support.isempty:
         raise ValueError("kernel_bandwidth requires a non-empty spike train")
     if candidates is not None:
         candidates = np.sort(np.asarray(candidates, dtype=float).ravel())
