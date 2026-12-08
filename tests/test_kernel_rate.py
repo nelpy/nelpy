@@ -7,6 +7,12 @@ import nelpy as nel
 
 
 def _inhomogeneous_poisson(rng, duration, peak=35.0):
+    """Simulate a Gaussian burst over a 2 Hz baseline by Poisson thinning.
+
+    ``peak`` is the proposal rate in Hz and must bound the target rate, which
+    peaks at 27 Hz.
+    """
+
     def rate(t):
         return 2 + 25 * np.exp(-0.5 * ((t - duration / 4) / 0.6) ** 2)
 
@@ -15,9 +21,16 @@ def _inhomogeneous_poisson(rng, duration, peak=35.0):
 
 
 def _exact_cost(spikes_by_interval, width):
-    """Shimazaki-Shinomoto cost from all spike pairs within each interval."""
+    """Evaluate the pairwise Shimazaki-Shinomoto cost within each interval.
+
+    This serves as the reference for the FFT-based bandwidth selector. The
+    squared-rate term integrates pairs of kernels, including self-pairs,
+    using a Gaussian of width ``sqrt(2) * width`` at each lag. The cross term
+    evaluates a single kernel of width ``width`` for each distinct pair.
+    """
     cost = 0.0
     for spikes in spikes_by_interval:
+        # lags[i, j] = spikes[i] - spikes[j]
         lags = spikes[:, None] - spikes[None, :]
         both = norm.pdf(lags, scale=np.sqrt(2) * width).sum()
         cross = norm.pdf(lags, scale=width).sum() - spikes.size * norm.pdf(
