@@ -29,6 +29,7 @@ class TestRegularlySampledAnalogSignalArray:
     @pytest.mark.parametrize(
         ("intervals", "timestamps", "expected"),
         [
+            ([[0, 2]], [0, 1], [0, 1, 2]),
             ([[0, 2], [10, 12]], [0, 1, 10, 11], [0, 1, 10, 11, 12]),
             (
                 [[0, 4], [2, 6], [10, 12]],
@@ -36,7 +37,7 @@ class TestRegularlySampledAnalogSignalArray:
                 [0, 1, 2, 3, 4, 5, 10, 11, 12],
             ),
         ],
-        ids=["gapped", "gapped-with-overlap"],
+        ids=["contiguous", "gapped", "gapped-with-overlap"],
     )
     def test_asarray_n_samples_across_support(self, intervals, timestamps, expected):
         support = nel.EpochArray(intervals)
@@ -48,6 +49,9 @@ class TestRegularlySampledAnalogSignalArray:
 
         np.testing.assert_allclose(samples.xvals, expected)
         np.testing.assert_allclose(samples.yvals, [expected[:-1] + timestamps[-1:]])
+        first_sample = signal.asarray(n_samples=1)
+        np.testing.assert_allclose(first_sample.xvals, [expected[0]])
+        np.testing.assert_allclose(first_sample.yvals, [[timestamps[0]]])
         np.testing.assert_array_equal(signal.support.data, intervals)
 
     def test_copy(self):
