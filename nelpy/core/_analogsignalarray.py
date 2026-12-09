@@ -304,22 +304,9 @@ def rsasa_init_wrapper(func):
             func(args[0], **kwargs)
             return
 
-        # check if single AnalogSignal or multiple AnalogSignals in array
-        # and standardize data to 2D
-        if not isinstance(data, np.memmap):  # memmap is a special case
-            if not np.any(np.iscomplex(data)):
-                data = np.squeeze(data)
-        try:
-            if data.shape[0] == data.size:
-                data = np.expand_dims(data, axis=0)
-        except ValueError:
-            raise TypeError("Unsupported data type!")
-
         re_estimate_fs = False
-        no_fs = True
         fs = kwargs.get("fs", None)
         if fs is not None:
-            no_fs = False
             try:
                 if fs <= 0:
                     raise ValueError("fs must be positive")
@@ -337,6 +324,21 @@ def rsasa_init_wrapper(func):
             abscissa_vals = tdata
         else:
             abscissa_vals = kwargs.get("abscissa_vals", None)
+        if abscissa_vals is not None:
+            abscissa_vals = np.atleast_1d(np.squeeze(abscissa_vals))
+
+        if not isinstance(data, np.memmap) and not np.any(np.iscomplex(data)):
+            data = np.asarray(data)
+            # One explicit timestamp makes a column one sample per signal.
+            if not (
+                abscissa_vals is not None
+                and abscissa_vals.size == 1
+                and data.ndim == 2
+                and data.shape[1] == 1
+            ):
+                data = np.squeeze(data)
+        data = np.atleast_2d(data)
+
         if abscissa_vals is None:
             if kwargs.get("step", None) is not None:
                 raise ValueError(
@@ -344,23 +346,16 @@ def rsasa_init_wrapper(func):
                     "to infer regular abscissa values."
                 )
             abscissa_vals = np.arange(data.shape[1]) / fs
-        else:
-            if re_estimate_fs:
-                logger.info(
-                    "fs was not specified, so we try to estimate it from the data..."
-                )
-                fs = 1.0 / np.median(np.diff(abscissa_vals))
-                logger.info("fs was estimated to be {} Hz".format(fs))
-            else:
-                if no_fs:
-                    logging.warning(
-                        "fs was not specified, so we will assume default of 1 Hz..."
-                    )
-                    fs = 1
+        elif re_estimate_fs and abscissa_vals.size > 1:
+            logger.info(
+                "fs was not specified, so we try to estimate it from the data..."
+            )
+            fs = 1.0 / np.median(np.diff(abscissa_vals))
+            logger.info("fs was estimated to be {} Hz".format(fs))
 
         kwargs["fs"] = fs
         kwargs["data"] = data
-        kwargs["abscissa_vals"] = np.squeeze(abscissa_vals)
+        kwargs["abscissa_vals"] = abscissa_vals
 
         func(args[0], **kwargs)
         return
@@ -572,7 +567,7 @@ class RegularlySampledAnalogSignalArray:
         # Note: if both abscissa_vals and data are given and dimensionality does not
         # match, then TypeError!
 
-        abscissa_vals = np.squeeze(abscissa_vals).astype(float)
+        abscissa_vals = np.array(abscissa_vals, dtype=float)
         if abscissa_vals.shape[0] != data.shape[1]:
             # self.__init__([],empty=True)
             raise TypeError(
@@ -615,9 +610,12 @@ class RegularlySampledAnalogSignalArray:
             logger.info(
                 "creating support from abscissa_vals and step (inferred when not provided)."
             )
+            support_step = self._step
+            if support_step is None and abscissa_vals.size == 1:
+                support_step = 1 / self.fs
             self._abscissa.support = type(self._abscissa.support)(
                 utils.get_contiguous_segments(
-                    self._abscissa_vals, step=self._step, in_core=in_core
+                    self._abscissa_vals, step=support_step, in_core=in_core
                 )
             )
             if merge_sample_gap > 0:
@@ -625,7 +623,10 @@ class RegularlySampledAnalogSignalArray:
                     gap=merge_sample_gap
                 )
 
-        if np.abs((self.fs - self._estimate_fs()) / self.fs) > 0.01:
+        if (
+            self._abscissa_vals.size > 1
+            and np.abs((self.fs - self._estimate_fs()) / self.fs) > 0.01
+        ):
             logging.warning("estimated fs and provided fs differ by more than 1%")
 
     def __bake__(self):
