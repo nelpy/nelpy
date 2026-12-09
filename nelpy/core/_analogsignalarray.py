@@ -2135,11 +2135,26 @@ class RegularlySampledAnalogSignalArray:
         else:
             yvals = self._data_rowsig
 
-        lengths = self.lengths
+        intervals = self.support.data
+        if self.support.n_intervals > 1 and np.any(
+            intervals[1:, 0] < intervals[:-1, 1]
+        ):
+            # Overlapping intervals share samples, so use their union to find
+            # the interpolation boundaries.
+            intervals = self.support.merge().data
+            first_abscissavals_per_interval_idx, end_indices = np.searchsorted(
+                abscissa_vals, intervals
+            ).T
+            lengths = end_indices - first_abscissavals_per_interval_idx
+            last_abscissavals_per_interval_idx = end_indices - 1
+        else:
+            lengths = self.lengths
+            first_abscissavals_per_interval_idx = np.insert(
+                np.cumsum(lengths[:-1]), 0, 0
+            )
+            last_abscissavals_per_interval_idx = np.cumsum(lengths) - 1
         empty_interval_ids = np.argwhere(lengths == 0).squeeze().tolist()
-        first_abscissavals_per_interval_idx = np.insert(np.cumsum(lengths[:-1]), 0, 0)
         first_abscissavals_per_interval_idx[empty_interval_ids] = 0
-        last_abscissavals_per_interval_idx = np.cumsum(lengths) - 1
         last_abscissavals_per_interval_idx[empty_interval_ids] = 0
         first_abscissavals_per_interval = self._abscissa_vals[
             first_abscissavals_per_interval_idx
@@ -2150,7 +2165,7 @@ class RegularlySampledAnalogSignalArray:
 
         boundary_abscissa_vals = []
         boundary_vals = []
-        for ii, (start, stop) in enumerate(self.support.data):
+        for ii, (start, stop) in enumerate(intervals):
             if lengths[ii] == 0:
                 continue
             if first_abscissavals_per_interval[ii] > start:
@@ -2208,7 +2223,8 @@ class RegularlySampledAnalogSignalArray:
         at : array_like, optional
             Array of points to evaluate array at. If None, uses self._abscissa_vals.
         n_samples : int, optional
-            Number of points to interpolate at, distributed uniformly from support start to stop.
+            Number of points to interpolate at, spaced uniformly over elapsed
+            time within the support, excluding gaps.
         split_by_interval : bool, optional
             If True, separate arrays by intervals and return in a list.
         kind : str, optional
@@ -2275,7 +2291,19 @@ class RegularlySampledAnalogSignalArray:
                 "'at' and 'n_samples' cannot be used at the same time"
             )
         else:
-            at = np.linspace(self.support.start, self.support.stop, n_samples)
+            support = self.support.merge()
+            if support.n_intervals <= 1:
+                at = np.linspace(support.start, support.stop, n_samples)
+            else:
+                starts, stops = support.data.T
+                edges = np.r_[0.0, np.cumsum(stops - starts)]
+                offsets = np.linspace(0, edges[-1], n_samples)
+                # Map elapsed supported time back to the original time axis.
+                intervals = np.searchsorted(edges[1:-1], offsets, side="right")
+                at = starts[intervals] + (offsets - edges[intervals])
+                at = np.minimum(at, stops[intervals])
+                if at.size > 1:
+                    at[-1] = stops[-1]
 
         at = np.atleast_1d(at)
         if at.ndim > 1:
