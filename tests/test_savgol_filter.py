@@ -70,6 +70,20 @@ class TestSavgolFilter:
             )
         np.testing.assert_array_equal(filtered.lengths, asa.lengths)
 
+    def test_preserves_samples_at_support_stops(self):
+        timestamps = [0, 1, 2, 3, 6, 7, 8, 9]
+        bounds = [[0, 3], [6, 9]]
+        data = [0] * 4 + [100] * 4
+        asa = nel.AnalogSignalArray(
+            data, timestamps=timestamps, fs=1, support=nel.EpochArray(bounds)
+        )
+
+        filtered = nel.utils.savgol_filter(asa, window=3, polyorder=1)
+
+        np.testing.assert_allclose(filtered.data[0], data, atol=1e-12)
+        np.testing.assert_array_equal(filtered.abscissa_vals, timestamps)
+        np.testing.assert_array_equal(filtered.support.data, bounds)
+
     def test_window_longer_than_interval_uses_largest_odd_length(self):
         data = np.random.default_rng(3).normal(size=8)
         asa = nel.AnalogSignalArray(data, fs=10)

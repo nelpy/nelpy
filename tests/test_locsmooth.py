@@ -187,6 +187,25 @@ class TestLocsmooth:
         assert not np.array_equal(asa.data, original)
 
     @pytest.mark.parametrize(
+        ("timestamps", "bounds", "data"),
+        [
+            ([0, 1, 2, 3, 6, 7, 8, 9], [[0, 3], [6, 9]], [0] * 4 + [100] * 4),
+            ([0, 1, 2, 3, 4, 5, 6], [[0, 3], [3, 6]], [0] * 3 + [100] * 4),
+        ],
+        ids=["separate-intervals", "shared-boundary"],
+    )
+    def test_preserves_samples_at_support_stops(self, timestamps, bounds, data):
+        asa = nel.AnalogSignalArray(
+            data, timestamps=timestamps, fs=1, support=nel.EpochArray(bounds)
+        )
+
+        smoothed = nel.utils.locsmooth(asa, window=3)
+
+        np.testing.assert_allclose(smoothed.data[0], data, atol=1e-12)
+        np.testing.assert_array_equal(smoothed.abscissa_vals, timestamps)
+        np.testing.assert_array_equal(smoothed.support.data, bounds)
+
+    @pytest.mark.parametrize(
         ("window", "step", "error", "match"),
         [
             ("wide", None, TypeError, "window must be a positive scalar"),
