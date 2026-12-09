@@ -42,6 +42,20 @@ class TestRegularlySampledAnalogSignalArray:
 
         assert np.allclose(asa.abscissa_vals, np.arange(10) / 2)
 
+    @pytest.mark.parametrize("fs, step", [(4, 0.25), (None, 1)])
+    def test_single_sample_infers_support_from_sampling_rate(self, fs, step):
+        asa = nel.AnalogSignalArray([[1], [2]], timestamps=[2], fs=fs)
+
+        np.testing.assert_array_equal(asa.data, [[1], [2]])
+        np.testing.assert_array_equal(asa.abscissa_vals, [2])
+        np.testing.assert_array_equal(asa.support.data, [[2, 2 + step]])
+        assert asa.fs == 1 / step
+
+    def test_column_vector_with_multiple_timestamps_is_a_single_signal(self):
+        asa = nel.AnalogSignalArray([[1], [2]], timestamps=[2, 3], fs=1)
+
+        np.testing.assert_array_equal(asa.data, [[1, 2]])
+
     def test_step_without_abscissa_vals_raises(self):
         data = np.random.RandomState(0).rand(5, 10)
 

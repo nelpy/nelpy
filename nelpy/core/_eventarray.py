@@ -1805,62 +1805,61 @@ class BinnedEventArray(BaseEventArray):
             of bins
         """
 
-        if interval.length < ds:
+        start, stop = interval.start, interval.stop
+        duration = stop - start
+        n = int(np.floor(duration / ds))
+        next_count = n + 1
+        next_width = next_count * ds
+        # Each input and each computed width can be rounded by half an ULP.
+        roundoff = (
+            np.spacing(abs(start))
+            + np.spacing(abs(stop))
+            + np.spacing(duration)
+            + np.spacing(next_width)
+            + next_count * np.spacing(ds)
+        ) / 2
+        if duration > 0 and roundoff < ds / 2 and next_width - duration <= roundoff:
+            n += 1
+
+        if n == 0:
             logging.warning("interval duration is less than bin size: ignoring...")
             return None, None
 
-        n = int(np.floor(interval.length / ds))  # number of bins
-
         # linspace is better than arange for non-integral steps
-        bins = np.linspace(interval.start, interval.start + n * ds, n + 1)
+        bins = np.linspace(start, start + n * ds, n + 1)
+        bins[-1] = min(bins[-1], stop)
         centers = bins[:-1] + (ds / 2)
         return bins, centers
 
     def _bin_events(self, eventarray, intervalArray, ds):
-        """
-        Docstring goes here. TBD. For use with bins that are contained
-        wholly inside the intervals.
-
-        """
-        b = []  # bin list
-        c = []  # centers list
-        s = []  # data list
-        for nn in range(eventarray.n_series):
-            s.append([])
-        left_edges = []
-        right_edges = []
-        counter = 0
+        """Count events in half-open bins wholly inside the intervals."""
+        bin_edges = []
+        bin_centers = []
+        counts = [[] for _ in range(eventarray.n_series)]
+        binned_support = []
+        support = []
         for interval in intervalArray:
             bins, centers = self._get_bins_inside_interval(interval, ds)
-            if bins is not None:
-                for uu, eventarraydatas in enumerate(eventarray.data):
-                    event_counts, _ = np.histogram(
-                        eventarraydatas,
-                        bins=bins,
-                        density=False,
-                        range=(interval.start, interval.stop),
-                    )  # TODO: is it faster to limit range, or to cut out events?
-                    s[uu].extend(event_counts.tolist())
-                left_edges.append(counter)
-                counter += len(centers) - 1
-                right_edges.append(counter)
-                counter += 1
-                b.extend(bins.tolist())
-                c.extend(centers.tolist())
-        self._bins = np.array(b)
-        self._bin_centers = np.array(c)
-        self._data = np.array(s)
-        le = np.array(left_edges)
-        le = le[:, np.newaxis]
-        re = np.array(right_edges)
-        re = re[:, np.newaxis]
-        self._binned_support = np.hstack((le, re))
-        support_starts = self.bins[np.insert(np.cumsum(self.lengths + 1), 0, 0)[:-1]]
-        support_stops = self.bins[np.insert(np.cumsum(self.lengths + 1) - 1, 0, 0)[1:]]
-        supportdata = np.vstack([support_starts, support_stops]).T
-        self._abscissa.support = type(self._abscissa.support)(
-            supportdata
-        )  # set support to TRUE bin support
+            if bins is None:
+                continue
+
+            for series_counts, events in zip(counts, eventarray.data):
+                edge_indices = np.searchsorted(events, bins, side="left")
+                series_counts.extend(np.diff(edge_indices).tolist())
+
+            first_bin = len(bin_centers)
+            binned_support.append((first_bin, first_bin + len(centers) - 1))
+            support.append((bins[0], bins[-1]))
+            bin_edges.extend(bins.tolist())
+            bin_centers.extend(centers.tolist())
+
+        self._bins = np.array(bin_edges)
+        self._bin_centers = np.array(bin_centers)
+        self._data = np.array(counts, dtype=int).reshape(
+            eventarray.n_series, len(bin_centers)
+        )
+        self._binned_support = np.array(binned_support, dtype=int).reshape(-1, 2)
+        self._abscissa.support = type(self._abscissa.support)(support)
 
     @keyword_deprecation(replace_x_with_y={"bw": "truncate"})
     def smooth(
