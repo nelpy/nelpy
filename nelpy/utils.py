@@ -1243,7 +1243,7 @@ def get_contiguous_segments(
         bdries = []
 
         if not index:
-            for k, g in groupby(enumerate(data), lambda ix: ix[0] - ix[1]):
+            for k, g in groupby(enumerate(data), lambda ix: (ix[0] - ix[1])):
                 f = itemgetter(1)
                 gen = (f(x) for x in g)
                 start = next(gen)
@@ -1253,7 +1253,7 @@ def get_contiguous_segments(
                 bdries.append([start, stop + step])
         else:
             counter = 0
-            for k, g in groupby(enumerate(data), lambda ix: ix[0] - ix[1]):
+            for k, g in groupby(enumerate(data), lambda ix: (ix[0] - ix[1])):
                 f = itemgetter(1)
                 gen = (f(x) for x in g)
                 _ = next(gen)
