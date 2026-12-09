@@ -2653,6 +2653,18 @@ def _running_line(data, window_samples, step_samples):
     return _running_line_kernel(data, min(window_samples, data.shape[1]), step_samples)
 
 
+def _smoothing_interval_indices(obj):
+    """Find the data slice for each support interval from sample timestamps."""
+    times = obj.abscissa_vals
+    starts, stops = obj.support.data.T
+    first = np.searchsorted(times, starts)
+    # Analog restriction retains samples at the stop with a small tolerance.
+    last = np.searchsorted(times, stops + 1e-10, side="right")
+    # Give a shared boundary sample to the interval that starts there.
+    np.minimum(last[:-1], first[1:], out=last[:-1], where=stops[:-1] <= starts[1:])
+    return zip(first, last)
+
+
 def locsmooth(obj, *, window, step=None, inplace=False):
     """Smooth a regularly sampled signal with Chronux-style running-line fits.
 
@@ -2747,7 +2759,7 @@ def locsmooth(obj, *, window, step=None, inplace=False):
 
     out = obj if inplace else obj.copy()
     smoothed = np.empty(out.data.shape, dtype=np.result_type(out.data.dtype, float))
-    for start, stop in out._data_interval_indices():
+    for start, stop in _smoothing_interval_indices(out):
         if stop - start < 2:
             raise ValueError(
                 "locsmooth requires at least two samples per support interval"
@@ -2865,7 +2877,7 @@ def savgol_filter(obj, *, window, polyorder=2, deriv=0, inplace=False):
 
     out = obj if inplace else obj.copy()
     filtered = np.empty(out.data.shape, dtype=np.result_type(out.data.dtype, float))
-    for start, stop in out._data_interval_indices():
+    for start, stop in _smoothing_interval_indices(out):
         n_samples = stop - start
         largest_odd = n_samples if n_samples % 2 else n_samples - 1
         window_length = min(window_samples, largest_odd)
