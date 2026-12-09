@@ -10,23 +10,31 @@ __all__ = [
     "linear_merge",
     "PrettyDuration",
     "ddt_asa",
+    "locsmooth",
+    "savgol_filter",
     "get_contiguous_segments",
     "get_events_boundaries",
     "get_threshold_crossing_epochs",
     "_bst_get_bins",
+    "kernel_rate",
+    "kernel_bandwidth",
 ]
 
 import copy
 import logging
+import operator
 from collections import namedtuple
 from itertools import tee
 from math import floor
 
+import numba
 import numpy as np
 from numpy import ceil, log
 from scipy.ndimage import gaussian_filter as scipy_gaussian_filter
 from scipy.ndimage import gaussian_filter1d
 from scipy.signal import hilbert
+from scipy.signal import savgol_filter as scipy_savgol_filter
+from scipy.special import erf, ndtr
 
 from . import core  # so that core.RegularlySampledAnalogSignalArray is exposed
 from .utils_.decorators import keyword_deprecation
@@ -1980,6 +1988,320 @@ def nextfastpower(n):
     return int(min(n2 * n35))
 
 
+@numba.njit(cache=True, parallel=True)
+def _gaussian_kernel_sums(spikes, offsets, centers, sigmas, truncate):
+    n_units = offsets.size - 1
+    out = np.zeros((n_units, centers.size))
+    for unit in numba.prange(n_units):
+        sigma = sigmas[unit]
+        reach = truncate * sigma
+        for spike in spikes[offsets[unit] : offsets[unit + 1]]:
+            lo = np.searchsorted(centers, spike - reach, side="left")
+            hi = np.searchsorted(centers, spike + reach, side="right")
+            for k in range(lo, hi):
+                z = (centers[k] - spike) / sigma
+                out[unit, k] += np.exp(-0.5 * z * z)
+    return out
+
+
+def _spikes_by_interval(st, intervals):
+    """Sorted spike times of each unit, split by support interval [start, stop)."""
+    units = [np.sort(np.asarray(times, dtype=float)) for times in st.data]
+    by_interval = []
+    for start, stop in intervals:
+        by_interval.append(
+            [
+                times[np.searchsorted(times, start) : np.searchsorted(times, stop)]
+                for times in units
+            ]
+        )
+    return by_interval
+
+
+def kernel_rate(st, *, ds, sigma, truncate=4, edge_correction=True):
+    """Estimate firing rates by placing a Gaussian kernel on every spike time.
+
+    Each spike contributes a Gaussian density centered on its exact time, so the
+    estimate is non-negative without first rounding spikes into bins. Rates are
+    evaluated at the bin centers of ``st.bin(ds=ds)``. Spikes in the original
+    support interval can contribute even if they fall beyond its last full bin.
+
+    Parameters
+    ----------
+    st : SpikeTrainArray
+        Spike times. Any :class:`EventArray` is accepted.
+    ds : float
+        Spacing of the output samples, in the units of the spike times.
+    sigma : float or array-like
+        Standard deviation of the Gaussian kernel, in the units of the spike
+        times. Either one value for all units or one value per unit, e.g. the
+        output of :func:`kernel_bandwidth`. A NaN for a unit with fewer than two
+        spikes uses ``ds`` as the bandwidth. Units with no spikes have zero rate.
+    truncate : float, optional
+        Truncate the kernel at this many standard deviations. The truncated
+        kernel is renormalized to unit area. Default is 4.
+    edge_correction : bool, optional
+        If True (default), normalize at each evaluation point by the kernel
+        mass inside the original support interval. This corrects boundary bias
+        for a locally constant rate without guaranteeing preservation of spike
+        count. If False, apply no adjustment for the support boundaries.
+
+    Returns
+    -------
+    AnalogSignalArray
+        One signal per unit, in spikes per unit time (Hz for spike times in
+        seconds), sampled every ``ds`` with the support of ``st.bin(ds=ds)``.
+
+    Notes
+    -----
+    Unlike local polynomial regression smoothers, a kernel rate estimate
+    cannot become negative.
+
+    Examples
+    --------
+    >>> st = nel.SpikeTrainArray([0.1, 0.12, 0.5, 0.9], support=nel.EpochArray([0, 1]))
+    >>> rate = nel.utils.kernel_rate(st, ds=0.01, sigma=0.05)
+
+    """
+    if not isinstance(st, core.EventArray):
+        raise NotImplementedError(f"kernel_rate for {type(st)} is not yet supported!")
+    if st.n_series == 0 or st.support.isempty:
+        raise ValueError("kernel_rate requires a non-empty spike train")
+
+    try:
+        ds = float(ds)
+        truncate = float(truncate)
+        sigmas = np.broadcast_to(np.asarray(sigma, dtype=float), (st.n_series,)).copy()
+    except (TypeError, ValueError):
+        raise ValueError(
+            "ds and truncate must be scalars, and sigma a scalar or one value per unit"
+        )
+    for name, value in [("ds", ds), ("truncate", truncate)]:
+        if not np.isfinite(value) or value <= 0:
+            raise ValueError(f"{name} must be positive and finite")
+    sigmas[np.isnan(sigmas) & (st.n_events < 2)] = ds
+    if not np.all(np.isfinite(sigmas)) or np.any(sigmas <= 0):
+        raise ValueError("sigma must be positive and finite")
+
+    bst = st.bin(ds=ds)
+    if bst.isempty:
+        raise ValueError("ds is longer than every support interval")
+    centers = bst.bin_centers
+    rates = np.zeros((st.n_series, centers.size))
+    kernel_mass = erf(truncate / np.sqrt(2))
+    widths = sigmas[:, np.newaxis]
+    intervals = st.support.data
+    original_intervals = iter(zip(intervals, _spikes_by_interval(st, intervals)))
+    for (binned_start, binned_stop), (first, last) in zip(
+        bst.support.data, bst.binned_support
+    ):
+        (start, stop), spikes = next(original_intervals)
+        # Binning skips epochs with no full bin and starts each grid at its epoch onset.
+        while start != binned_start or stop < binned_stop:
+            (start, stop), spikes = next(original_intervals)
+        if not any(times.size for times in spikes):
+            continue
+        grid = centers[first : last + 1]
+        offsets = np.r_[0, np.cumsum([times.size for times in spikes])]
+        sums = _gaussian_kernel_sums(
+            np.concatenate(spikes), offsets, grid, sigmas, truncate
+        )
+        rate = sums / (np.sqrt(2 * np.pi) * widths * kernel_mass)
+        if edge_correction:
+            upper = np.minimum((stop - grid) / widths, truncate)
+            lower = np.maximum((start - grid) / widths, -truncate)
+            rate *= kernel_mass / (ndtr(upper) - ndtr(lower))
+        rates[:, first : last + 1] = rate
+
+    return core.AnalogSignalArray(
+        rates,
+        abscissa_vals=centers,
+        fs=1 / ds,
+        support=bst.support,
+        labels=st.series_labels,
+        ordinate=core.AnalogSignalArrayOrdinate(
+            base_unit="Hz", labelstring="firing rate ({})"
+        ),
+    )
+
+
+# A power of two ensures next_fast_len cannot round an eligible grid past it.
+_MAX_BANDWIDTH_FFT_SIZE = 2**18
+_DIRECT_BANDWIDTH_MAX_SPIKES = 32
+
+
+def _direct_bandwidth_cost(spikes, candidates):
+    """Evaluate all ordered spike pairs for a small interval."""
+    lags = spikes[:, np.newaxis] - spikes
+    cost = np.empty_like(candidates)
+    for index, width in enumerate(candidates):
+        with np.errstate(over="ignore"):
+            squared_lags = (lags / width) ** 2
+        both = np.exp(-squared_lags / 4).sum() / np.sqrt(2)
+        cross = np.exp(-squared_lags / 2).sum() - spikes.size
+        cost[index] = (both - 2 * cross) / np.sqrt(2 * np.pi) / width
+    return cost
+
+
+@numba.njit(cache=True)
+def _weighted_histogram_pairs(bins, counts, weights):
+    """Sum the kernel weights over ordered pairs of occupied bins."""
+    total = 0.0
+    for i in range(bins.size):
+        count = float(counts[i])
+        total += count * count * weights[0]
+        for j in range(i + 1, bins.size):
+            lag = bins[j] - bins[i]
+            if lag >= weights.size:
+                break
+            total += 2 * count * counts[j] * weights[lag]
+    return total
+
+
+def _sparse_histogram_bandwidth_cost(spikes, candidates):
+    """Use only occupied bins when a dense FFT would exceed the size limit."""
+    bins_per_width = 5
+    # Beyond eight standard deviations of the broader overlap kernel, the
+    # weights are negligible. The lookup stays small for every candidate.
+    radius = int(np.ceil(8 * np.sqrt(2) * bins_per_width))
+    squared_lags = (np.arange(radius + 1) / bins_per_width) ** 2
+    weights = np.exp(-squared_lags / 4) / np.sqrt(2) - 2 * np.exp(-squared_lags / 2)
+    gaps = np.diff(spikes)
+    cost = np.empty_like(candidates)
+    for index, width in enumerate(candidates):
+        # Cap gaps beyond the lookup radius. This keeps bin coordinates
+        # representable even for tiny widths in long recordings.
+        with np.errstate(over="ignore"):
+            steps = np.minimum(gaps / width * bins_per_width, radius + 2)
+        bins = np.floor(np.r_[0.0, np.cumsum(steps)]).astype(np.int64)
+        occupied, counts = np.unique(bins, return_counts=True)
+        pairs = _weighted_histogram_pairs(occupied, counts, weights)
+        # The cross term excludes each spike's contribution to itself.
+        cost[index] = (pairs + 2 * spikes.size) / np.sqrt(2 * np.pi) / width
+    return cost
+
+
+def _fft_bandwidth_cost(spikes, start, n_bins, n_fft, candidates, bin_width):
+    """Approximate all candidate costs with one FFT of a fine histogram."""
+    bins = np.minimum(((spikes - start) / bin_width).astype(int), n_bins - 1)
+    counts = np.bincount(bins, minlength=n_bins).astype(float)
+    power = np.abs(np.fft.rfft(counts, n_fft)) ** 2
+    power[1:] *= 2  # one-sided spectrum
+    if n_fft % 2 == 0:
+        power[-1] /= 2
+    frequencies = np.arange(power.size) / (n_fft * bin_width)
+    cost = 2 * spikes.size / np.sqrt(2 * np.pi) / candidates
+    for index, width in enumerate(candidates):
+        n_keep = np.searchsorted(frequencies, 1.3 / width)
+        gain = np.exp(-2 * (np.pi * width * frequencies[:n_keep]) ** 2)
+        cost[index] += power[:n_keep] @ (gain * gain - 2 * gain) / (n_fft * bin_width)
+    return cost
+
+
+def _bandwidth_cost(spikes_by_interval, intervals, candidates, bin_width):
+    """Evaluate the Shimazaki-Shinomoto objective within support intervals."""
+    cost = np.zeros_like(candidates)
+    for spikes, (start, stop) in zip(spikes_by_interval, intervals):
+        if spikes.size == 0:
+            continue
+        if spikes.size <= _DIRECT_BANDWIDTH_MAX_SPIKES:
+            cost += _direct_bandwidth_cost(spikes, candidates)
+            continue
+
+        # Check both the histogram and the padding before allocating either.
+        with np.errstate(over="ignore", divide="ignore"):
+            n_bins = np.ceil((stop - start) / bin_width)
+            padding = np.ceil((candidates[-1] / bin_width) * 5 * np.sqrt(2))
+        if n_bins + padding <= _MAX_BANDWIDTH_FFT_SIZE:
+            n_bins = max(1, int(n_bins))
+            n_fft = next_fast_len(n_bins + int(padding))
+            cost += _fft_bandwidth_cost(
+                spikes, start, n_bins, n_fft, candidates, bin_width
+            )
+        else:
+            cost += _sparse_histogram_bandwidth_cost(spikes, candidates)
+    return cost
+
+
+def kernel_bandwidth(st, *, candidates=None):
+    """Choose a Gaussian kernel bandwidth for each unit from its spike times.
+
+    For each unit, the bandwidth is the candidate that minimizes Shimazaki and
+    Shinomoto's (2010) estimate of the integrated squared error between the
+    kernel rate estimate and the unknown underlying rate, assuming spikes from
+    a Poisson process. Only the spike times are used, so the bandwidth is chosen
+    without a hand-tuned smoothing parameter. Pairs of spikes from different
+    support intervals are ignored.
+
+    Parameters
+    ----------
+    st : SpikeTrainArray
+        Spike times. Any :class:`EventArray` is accepted.
+    candidates : array-like, optional
+        Bandwidths to compare, in the units of the spike times. By default, 100
+        log-spaced values from a tenth of the unit's mean inter-spike interval
+        to a quarter of the longest support interval.
+
+    Returns
+    -------
+    np.ndarray
+        One bandwidth per unit, suitable as ``sigma`` for :func:`kernel_rate`.
+        NaN for units with fewer than two spikes. When passed to
+        :func:`kernel_rate`, these units use the output spacing as a fallback.
+
+    Notes
+    -----
+    The objective scores full Gaussian kernels without edge correction.
+    `kernel_rate` truncates kernels and applies edge correction by default, so
+    its fitted rate near a boundary can favor a different width.
+
+    Small spike sets use direct pairwise sums. Other sets use a fine histogram
+    with bins one fifth of the smallest candidate width when the padded FFT
+    fits the allocation limit. Larger grids use only the occupied bins, at a
+    bin width of one fifth of each candidate bandwidth.
+
+    References
+    ----------
+    Shimazaki, H. & Shinomoto, S. (2010). Kernel bandwidth optimization in spike
+    rate estimation. Journal of Computational Neuroscience, 29, 171-182.
+
+    Examples
+    --------
+    >>> sigma = nel.utils.kernel_bandwidth(st)
+    >>> rate = nel.utils.kernel_rate(st, ds=0.01, sigma=sigma)
+
+    """
+    if not isinstance(st, core.EventArray):
+        raise NotImplementedError(
+            f"kernel_bandwidth for {type(st)} is not yet supported!"
+        )
+    if st.n_series == 0 or st.support.isempty:
+        raise ValueError("kernel_bandwidth requires a non-empty spike train")
+    if candidates is not None:
+        candidates = np.sort(np.asarray(candidates, dtype=float).ravel())
+        if candidates.size == 0 or not np.all(np.isfinite(candidates)):
+            raise ValueError("candidates must be a non-empty array of finite values")
+        if candidates[0] <= 0:
+            raise ValueError("candidates must be positive")
+
+    intervals = st.support.data
+    spikes_by_interval = _spikes_by_interval(st, intervals)
+    bandwidths = np.full(st.n_series, np.nan)
+    for unit in range(st.n_series):
+        unit_spikes = [spikes[unit] for spikes in spikes_by_interval]
+        n_spikes = sum(spikes.size for spikes in unit_spikes)
+        if n_spikes < 2:
+            continue
+        widths = candidates
+        if widths is None:
+            mean_isi = st.support.duration / n_spikes
+            longest = np.max(intervals[:, 1] - intervals[:, 0])
+            widths = np.geomspace(mean_isi / 10, max(longest / 4, mean_isi), 100)
+        cost = _bandwidth_cost(unit_spikes, intervals, widths, widths[0] / 5)
+        bandwidths[unit] = widths[np.argmin(cost)]
+    return bandwidths
+
+
 @keyword_deprecation(replace_x_with_y={"bw": "truncate"})
 def gaussian_filter(
     obj,
@@ -2257,6 +2579,320 @@ def gaussian_filter(
                         )
                     )
 
+    return out
+
+
+def _round_half_up(value):
+    """Round a non-negative scalar with MATLAB's half-up convention."""
+    return int(np.floor(value + 0.5))
+
+
+@numba.njit(cache=True, parallel=True)
+def _running_line_kernel(data, window_samples, step_samples):
+    n_signals, n_samples = data.shape
+    w = window_samples
+    # Windows start every step_samples, plus one final window ending at the last sample.
+    n_grid = (n_samples - w) // step_samples + 1
+    final_start = n_samples - w
+    has_final = (n_grid - 1) * step_samples != final_start
+    n_windows = n_grid + 1 if has_final else n_grid
+
+    center = (w + 1) / 2.0
+    half = w / 2.0
+    centered = np.empty(w)
+    weights = np.empty(w)
+    position_ss = 0.0
+    for j in range(w):
+        centered[j] = j + 1 - center
+        position_ss += centered[j] * centered[j]
+        # Chronux uses a tricube taper to blend adjacent unweighted line fits.
+        weights[j] = (1.0 - abs((j + 1 - half) / half) ** 3) ** 3
+
+    means = np.empty((n_signals, n_windows), dtype=data.dtype)
+    slopes = np.empty((n_signals, n_windows), dtype=data.dtype)
+    for k in numba.prange(n_windows):
+        start = final_start if k == n_grid else k * step_samples
+        for i in range(n_signals):
+            total = 0.0
+            moment = 0.0
+            for j in range(w):
+                value = data[i, start + j]
+                total += value
+                moment += value * centered[j]
+            means[i, k] = total / w
+            slopes[i, k] = moment / position_ss
+
+    # Each sample gathers the fits covering it, so samples can run in parallel.
+    out = np.empty_like(data)
+    for t in numba.prange(n_samples):
+        k_hi = min(t // step_samples, n_grid - 1)
+        first = t - w + 1
+        k_lo = 0 if first <= 0 else (first + step_samples - 1) // step_samples
+        for i in range(n_signals):
+            blended = 0.0
+            normalization = 0.0
+            last_fit = 0.0
+            for k in range(k_lo, k_hi + 1):
+                offset = t - k * step_samples
+                last_fit = means[i, k] + slopes[i, k] * centered[offset]
+                blended += last_fit * weights[offset]
+                normalization += weights[offset]
+            if has_final and t >= final_start:
+                offset = t - final_start
+                last_fit = means[i, n_grid] + slopes[i, n_grid] * centered[offset]
+                blended += last_fit * weights[offset]
+                normalization += weights[offset]
+            # The final sample is covered only at zero taper weight; use its fit.
+            out[i, t] = blended / normalization if normalization > 0 else last_fit
+    return out
+
+
+def _running_line(data, window_samples, step_samples):
+    """Apply Chronux-style running-line smoothing to one continuous segment."""
+    data = np.ascontiguousarray(data, dtype=np.result_type(data.dtype, float))
+    return _running_line_kernel(data, min(window_samples, data.shape[1]), step_samples)
+
+
+def _smoothing_interval_indices(obj):
+    """Find the data slice for each support interval from sample timestamps."""
+    times = obj.abscissa_vals
+    starts, stops = obj.support.data.T
+    first = np.searchsorted(times, starts)
+    # Analog restriction retains samples at the stop with a small tolerance.
+    last = np.searchsorted(times, stops + 1e-10, side="right")
+    # Give a shared boundary sample to the interval that starts there.
+    np.minimum(last[:-1], first[1:], out=last[:-1], where=stops[:-1] <= starts[1:])
+    return zip(first, last)
+
+
+def locsmooth(obj, *, window, step=None, inplace=False):
+    """Smooth a regularly sampled signal with Chronux-style running-line fits.
+
+    This is a nelpy-native implementation of Chronux's ``locsmooth`` routine.
+    A line is fit to each fixed-width, overlapping window and adjacent fits are
+    blended with a tricube taper. Unlike Gaussian smoothing, local linear fits
+    preserve linear trends at the boundaries of each support interval.
+
+    Parameters
+    ----------
+    obj : RegularlySampledAnalogSignalArray
+        Signal to smooth. Each support interval is smoothed independently, so
+        data are never fit across a gap in support.
+    window : float
+        Width of each local fitting window in ``obj.base_unit``.
+    step : float, optional
+        Separation between consecutive fitting windows in ``obj.base_unit``.
+        Defaults to half ``window``, matching Chronux.
+    inplace : bool, optional
+        If True, replace ``obj`` data and return it. Otherwise, return a copy.
+        Default is False.
+
+    Returns
+    -------
+    RegularlySampledAnalogSignalArray
+        The smoothed signal, with the same type, sampling rate, timestamps, and
+        support as ``obj``.
+
+    Warnings
+    --------
+    Do not use ``locsmooth`` to estimate firing rates from binned spike counts.
+    A line fit around an isolated spike overshoots on either side of it, so the
+    result can contain negative firing rates. Use a non-negative Gaussian kernel rate estimate on
+    the spike times instead.
+
+    Notes
+    -----
+    ``window`` and ``step`` are converted to samples using MATLAB's half-up
+    rounding convention. A requested window longer than a support interval is
+    reduced to that interval's length, yielding one global linear fit there.
+    At least two samples are required per support interval.
+
+    The original Chronux implementation has an uncovered final sample and
+    fails for its documented full-length default window. This implementation
+    retains the running-line estimator while fitting a final window ending at
+    the support boundary.
+
+    The fits run in a numba-compiled kernel that is parallelized across
+    windows and samples. The first call in a new environment compiles the
+    kernel (cached on disk afterwards). Use ``numba.set_num_threads`` to limit
+    the number of threads.
+
+    Examples
+    --------
+    >>> asa = nel.AnalogSignalArray([0, 1, 4, 3, 4, 7], fs=10)
+    >>> smoothed = nel.utils.locsmooth(asa, window=0.4)
+
+    """
+    if not isinstance(obj, core.RegularlySampledAnalogSignalArray):
+        raise NotImplementedError(f"locsmooth for {type(obj)} is not yet supported!")
+    if obj.isempty:
+        raise ValueError("locsmooth requires at least two samples per support interval")
+    if obj.fs is None:
+        raise ValueError("obj must have a sampling rate for locsmooth")
+
+    try:
+        window = float(window)
+    except (TypeError, ValueError):
+        raise TypeError("window must be a positive scalar")
+    if not np.isfinite(window) or window <= 0:
+        raise ValueError("window must be a positive finite scalar")
+
+    if step is None:
+        step = window / 2
+    try:
+        step = float(step)
+    except (TypeError, ValueError):
+        raise TypeError("step must be a positive scalar")
+    if not np.isfinite(step) or step <= 0:
+        raise ValueError("step must be a positive finite scalar")
+
+    window_samples = _round_half_up(window * obj.fs)
+    step_samples = _round_half_up(step * obj.fs)
+    if window_samples < 2:
+        raise ValueError("window must contain at least two samples")
+    if step_samples < 1:
+        raise ValueError("step must contain at least one sample")
+    if step_samples >= window_samples:
+        raise ValueError("step must be shorter than window")
+    if not np.isfinite(obj.data).all():
+        raise ValueError("locsmooth does not support NaN or infinite samples")
+
+    out = obj if inplace else obj.copy()
+    smoothed = np.empty(out.data.shape, dtype=np.result_type(out.data.dtype, float))
+    for start, stop in _smoothing_interval_indices(out):
+        if stop - start < 2:
+            raise ValueError(
+                "locsmooth requires at least two samples per support interval"
+            )
+        smoothed[:, start:stop] = _running_line(
+            out.data[:, start:stop], window_samples, step_samples
+        )
+    out.data = smoothed
+    return out
+
+
+def savgol_filter(obj, *, window, polyorder=2, deriv=0, inplace=False):
+    """Smooth or differentiate a regularly sampled signal with a Savitzky-Golay filter.
+
+    A polynomial of degree ``polyorder`` is least-squares fit to a centered
+    window around every sample, and the fitted value (or its ``deriv``-th
+    derivative) at the window center is returned. This applies
+    :func:`scipy.signal.savgol_filter` to each support interval separately, so
+    no window ever spans a gap in support.
+
+    Parameters
+    ----------
+    obj : RegularlySampledAnalogSignalArray
+        Signal to filter. Each support interval is filtered independently.
+    window : float
+        Width of the fitting window in ``obj.base_unit``.
+    polyorder : int, optional
+        Degree of the fitted polynomial. Must be smaller than the window
+        length in samples. Default is 2.
+    deriv : int, optional
+        Order of the derivative to return, at most ``polyorder``. Derivatives
+        are per ``obj.base_unit``, e.g. ``deriv=1`` on positions in cm sampled
+        in seconds returns cm/s. Default is 0 (smoothing only).
+    inplace : bool, optional
+        If True, replace ``obj`` data and return it. Otherwise, return a copy.
+        Default is False.
+
+    Returns
+    -------
+    RegularlySampledAnalogSignalArray
+        The filtered signal, with the same type, sampling rate, timestamps, and
+        support as ``obj``.
+
+    Warnings
+    --------
+    Do not use ``savgol_filter`` to estimate firing rates from binned spike
+    counts. For ``polyorder >= 2`` the filter has negative weights, so the result
+    can contain negative firing rates around isolated spikes. Use a
+    non-negative Gaussian kernel rate estimate on the spike times instead.
+
+    Notes
+    -----
+    ``window`` is converted to samples with half-up rounding and, if the
+    result is even, increased by one so that every window is centered on a
+    sample. A window longer than a support interval is reduced to the largest
+    odd number of samples that fits in it.
+
+    Samples within half a window of a support boundary are evaluated from the
+    polynomial fit to the first or last full window of the interval
+    (SciPy's ``mode="interp"``), so no padding beyond the support is assumed.
+
+    Complex signals are filtered as separate real and imaginary parts.
+
+    Examples
+    --------
+    >>> asa = nel.AnalogSignalArray([0, 1, 4, 3, 4, 7, 6, 9], fs=10)
+    >>> smoothed = nel.utils.savgol_filter(asa, window=0.5, polyorder=2)
+    >>> slope = nel.utils.savgol_filter(asa, window=0.5, polyorder=2, deriv=1)
+
+    """
+    if not isinstance(obj, core.RegularlySampledAnalogSignalArray):
+        raise NotImplementedError(
+            f"savgol_filter for {type(obj)} is not yet supported!"
+        )
+    if obj.isempty:
+        raise ValueError("savgol_filter requires a non-empty signal")
+    if obj.fs is None:
+        raise ValueError("obj must have a sampling rate for savgol_filter")
+
+    try:
+        window = float(window)
+    except (TypeError, ValueError):
+        raise TypeError("window must be a positive scalar")
+    if not np.isfinite(window) or window <= 0:
+        raise ValueError("window must be a positive finite scalar")
+
+    try:
+        polyorder = operator.index(polyorder)
+        deriv = operator.index(deriv)
+    except TypeError:
+        raise TypeError("polyorder and deriv must be integers")
+    if polyorder < 0 or deriv < 0:
+        raise ValueError("polyorder and deriv must be non-negative")
+    if deriv > polyorder:
+        raise ValueError("deriv must not exceed polyorder")
+
+    window_samples = _round_half_up(window * obj.fs)
+    if window_samples % 2 == 0:
+        window_samples += 1
+    if window_samples <= polyorder:
+        raise ValueError("window must contain more samples than polyorder")
+    if not np.isfinite(obj.data).all():
+        raise ValueError("savgol_filter does not support NaN or infinite samples")
+
+    def _filter(data, window_length):
+        return scipy_savgol_filter(
+            data,
+            window_length,
+            polyorder,
+            deriv=deriv,
+            delta=1 / obj.fs,
+            axis=-1,
+            mode="interp",
+        )
+
+    out = obj if inplace else obj.copy()
+    filtered = np.empty(out.data.shape, dtype=np.result_type(out.data.dtype, float))
+    for start, stop in _smoothing_interval_indices(out):
+        n_samples = stop - start
+        largest_odd = n_samples if n_samples % 2 else n_samples - 1
+        window_length = min(window_samples, largest_odd)
+        if window_length <= polyorder:
+            raise ValueError(
+                "each support interval must contain more samples than polyorder"
+            )
+        segment = out.data[:, start:stop]
+        if np.iscomplexobj(segment):
+            real = _filter(segment.real, window_length)
+            imag = _filter(segment.imag, window_length)
+            filtered[:, start:stop] = real + 1j * imag
+        else:
+            filtered[:, start:stop] = _filter(segment, window_length)
+    out.data = filtered
     return out
 
 
