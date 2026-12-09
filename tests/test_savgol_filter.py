@@ -128,6 +128,17 @@ class TestSavgolFilter:
         with pytest.raises(ValueError, match="NaN or infinite"):
             nel.utils.savgol_filter(asa, window=0.3)
 
+    def test_rejects_empty_signal(self):
+        with pytest.raises(ValueError, match="requires a non-empty signal"):
+            nel.utils.savgol_filter(nel.AnalogSignalArray(empty=True), window=0.3)
+
+    def test_requires_sampling_rate(self, monkeypatch):
+        asa = nel.AnalogSignalArray([0, 1, 2, 3], fs=10)
+        monkeypatch.setattr(asa, "_fs", None)
+
+        with pytest.raises(ValueError, match="must have a sampling rate"):
+            nel.utils.savgol_filter(asa, window=0.3)
+
     def test_rejects_support_interval_too_short_for_polyorder(self):
         asa = nel.AnalogSignalArray(
             np.arange(12, dtype=float),

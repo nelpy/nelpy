@@ -64,6 +64,22 @@ class TestLocsmooth:
             atol=1e-12,
         )
 
+    @pytest.mark.parametrize("n_samples", [9, 10], ids=["grid-aligned", "off-grid"])
+    def test_running_line_source_matches_reference(self, n_samples, monkeypatch):
+        # Coverage.py can trace the Python source of the compiled kernel.
+        kernel = nel.utils._running_line_kernel
+        monkeypatch.setattr(
+            nel.utils, "_running_line_kernel", getattr(kernel, "py_func", kernel)
+        )
+        data = np.random.default_rng(51).normal(size=(2, n_samples))
+        asa = nel.AnalogSignalArray(data, fs=1)
+
+        smoothed = nel.utils.locsmooth(asa, window=6, step=3)
+
+        np.testing.assert_allclose(
+            smoothed.data, _reference_running_line(data, 6, 3), atol=1e-12
+        )
+
     def test_running_line_reference_values_and_metadata(self):
         data = np.array(
             [
@@ -173,10 +189,13 @@ class TestLocsmooth:
     @pytest.mark.parametrize(
         ("window", "step", "error", "match"),
         [
+            ("wide", None, TypeError, "window must be a positive scalar"),
             (0, None, ValueError, "positive finite"),
             (0.1, None, ValueError, "at least two samples"),
             (0.4, 0.4, ValueError, "shorter than window"),
             (0.4, 0, ValueError, "positive finite"),
+            (0.4, "short", TypeError, "step must be a positive scalar"),
+            (0.4, 0.01, ValueError, "step must contain at least one sample"),
         ],
     )
     def test_rejects_invalid_window_parameters(self, window, step, error, match):
@@ -191,6 +210,17 @@ class TestLocsmooth:
 
         asa = nel.AnalogSignalArray([0, np.nan, 1, 2], fs=10)
         with pytest.raises(ValueError, match="NaN or infinite"):
+            nel.utils.locsmooth(asa, window=0.2)
+
+    def test_rejects_empty_signal(self):
+        with pytest.raises(ValueError, match="at least two samples"):
+            nel.utils.locsmooth(nel.AnalogSignalArray(empty=True), window=0.2)
+
+    def test_requires_sampling_rate(self, monkeypatch):
+        asa = nel.AnalogSignalArray([0, 1, 2, 3], fs=10)
+        monkeypatch.setattr(asa, "_fs", None)
+
+        with pytest.raises(ValueError, match="must have a sampling rate"):
             nel.utils.locsmooth(asa, window=0.2)
 
     def test_rejects_support_interval_with_one_sample(self):
